@@ -35,7 +35,9 @@ jobs:
           python -m pip install -e ".[dev]"
 
       - name: Run tests
-        run: python -m pytest -q
+        run: |
+          mkdir -p .artifacts/pytest_tmp
+          python -m pytest -q
 
       - name: Build HCLI archive
         run: python scripts/package_hcli.py --output dist/main.zip
