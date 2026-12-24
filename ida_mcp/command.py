@@ -347,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     tui_parser.add_argument("file_path", help="Path to the executable or IDB")
     tui_parser.add_argument(
         "--keep-open", action="store_true",
-        help="Keep the worker alive after quitting (q closes it when this TUI is its last user)"
+        help="Keep the worker alive after quitting (by default quit saves and closes it)"
     )
     tui_parser.add_argument(
         "--timeout", type=int, default=300, help="Open timeout in seconds (default 300)"

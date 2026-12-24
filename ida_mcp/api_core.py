@@ -574,11 +574,7 @@ def list_segments() -> dict:
     items: List[dict] = []
     
     try:
-        for seg in idautils.Segments():
-            info = ida_shims.segment_info(seg)
-            if not info:
-                continue
-
+        for info in ida_shims.iter_segment_infos():
             name = info["name"]
             seg_class = info["sclass"]
 
@@ -650,23 +646,12 @@ def add_segment(
 
     ok = ida_shims.add_segment(start, end, name, seg_class, perm_val, bitness_map[bitness])
     if not ok:
-        detail = None
-        try:
-            import ida_kernwin  # type: ignore
-
-            if hasattr(ida_kernwin, "get_warning_message"):
-                detail = ida_kernwin.get_warning_message(ida_kernwin.SK_WARNING)
-        except Exception:  # noqa: BLE001 - diagnostic detail is best effort
-            detail = None
-        result = {
+        return {
             "error": "add_segment failed",
             "start_ea": hex_addr(start),
             "end_ea": hex_addr(end),
             "bitness": bitness,
         }
-        if detail:
-            result["detail"] = detail
-        return result
 
     return {
         "name": name,
@@ -812,10 +797,7 @@ def survey_binary() -> dict:
 
     segments: List[dict] = []
     try:
-        for seg_ea in idautils.Segments():
-            info = ida_shims.segment_info(seg_ea)
-            if not info:
-                continue
+        for info in ida_shims.iter_segment_infos():
             segments.append({
                 "name": info["name"],
                 "start_ea": hex_addr(int(info["start_ea"])),

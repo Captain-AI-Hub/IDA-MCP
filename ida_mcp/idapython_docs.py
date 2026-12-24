@@ -24,6 +24,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 _MAX_DOC_CHARS = 4000
 
 _MODULE_NAME_RE = re.compile(r"^ida(_[a-z0-9_]+)?$")
+# Origins whose callables IDAPython re-exports into every ida_* namespace
+# without them being API: the modules IDAPython 9.5 generates start with
+# ``from typing import List, Tuple, Union`` for annotations. A deny-list on
+# purpose: IDAPython-defined callables have reported varying origins across
+# SWIG versions, so anything unrecognised is kept rather than dropped.
+_NON_API_ORIGINS = frozenset({"typing"})
+# A docstring signature line such as ``foo(a, b=1) -> int`` or ``foo(*args)``.
+# IDAPython 9.5 starts docstrings with prose, so a line that merely contains
+# a parenthesis (``... by calling find_func_bounds(...)``) is not a signature.
+_DOC_SIGNATURE_RE = re.compile(r"^\w+\(.*\)(\s*->\s*\S.*)?$")
 
 
 # ============================================================================
@@ -36,12 +46,31 @@ def _iter_candidate_modules() -> List[str]:
 
     Importing ida_* modules from a bridge handler thread can violate IDA's
     main-thread rule, so unknown modules are skipped rather than imported.
+    The ``ida_mcp`` package itself matches the name pattern but is not part
+    of IDAPython.
     """
-    names = {name for name, module in sys.modules.items() if _MODULE_NAME_RE.match(name)}
+    names = {
+        name
+        for name, module in sys.modules.items()
+        if _MODULE_NAME_RE.match(name) and not name.startswith("ida_mcp")
+    }
     names.update(
         name for name in ("idc", "idaapi", "idautils") if sys.modules.get(name) is not None
     )
     return sorted(names)
+
+
+def _is_reference_entry(attr: Any) -> bool:
+    """Whether a module attribute is part of the IDAPython reference.
+
+    Classes always qualify. Other callables are dropped only when they are
+    known non-API re-exports (see ``_NON_API_ORIGINS``).
+    """
+    if inspect.isclass(attr):
+        return True
+    if not callable(attr):
+        return False
+    return getattr(attr, "__module__", None) not in _NON_API_ORIGINS
 
 
 def list_modules() -> List[Dict[str, Any]]:
@@ -54,8 +83,7 @@ def list_modules() -> List[Dict[str, Any]]:
         entry_count = sum(
             1
             for attr_name, attr in vars(module).items()
-            if not attr_name.startswith("_")
-            and (inspect.isclass(attr) or inspect.isroutine(attr) or callable(attr))
+            if not attr_name.startswith("_") and _is_reference_entry(attr)
         )
         doc = (inspect.getdoc(module) or "").strip().splitlines()
         modules.append(
@@ -74,7 +102,7 @@ def _signature_of(obj: Any, fallback_doc: str) -> str:
     except (TypeError, ValueError):
         pass
     first_line = fallback_doc.strip().splitlines()[0] if fallback_doc.strip() else ""
-    if "(" in first_line:
+    if _DOC_SIGNATURE_RE.match(first_line):
         return first_line.strip()
     return ""
 
@@ -99,6 +127,8 @@ def snapshot_module(module_name: str) -> Dict[str, Any]:
         if attr_name.startswith("_"):
             continue
         attr = getattr(module, attr_name)
+        if not _is_reference_entry(attr):
+            continue
         if inspect.isclass(attr):
             entries.append(
                 {

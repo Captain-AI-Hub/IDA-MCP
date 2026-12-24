@@ -12,8 +12,10 @@ Run with:
     pytest -m debug         # Run only debug module tests
     pytest test_debug.py    # Run all tests in this file
 """
+import platform
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -102,14 +104,91 @@ class DebugState:
     debugger_started: bool = False
 
 
+class _FakeBpt:
+    """ida_dbg.bpt_t stand-in, filled in by the fake get_bpt()/getn_bpt()."""
+
+    def __init__(self):
+        self.ea = -1
+        self.size = 0
+        self.type = 0
+        self._enabled = False
+
+    def enabled(self):
+        return self._enabled
+
+    def _fill(self, ea, props):
+        self.ea = ea
+        self.size = props["size"]
+        self.type = props["type"]
+        self._enabled = props["enabled"]
+
+
+class _FakeDbg:
+    """ida_dbg stand-in for a suspended process with the IDA 9 bpt_t API.
+
+    Breakpoints are kept as ``{ea: {"enabled": bool, "size": int, "type": int}}``.
+    """
+
+    bpt_t = _FakeBpt
+
+    def __init__(self, bpts=None):
+        self.bpts = dict(bpts or {})
+
+    def is_debugger_on(self):
+        return True
+
+    # breakpoints
+    def get_bpt_qty(self):
+        return len(self.bpts)
+
+    def getn_bpt(self, n, bpt):
+        if not 0 <= n < len(self.bpts):
+            return False
+        ea = sorted(self.bpts)[n]
+        bpt._fill(ea, self.bpts[ea])
+        return True
+
+    def get_bpt(self, ea, bpt):
+        if ea not in self.bpts:
+            return False
+        bpt._fill(ea, self.bpts[ea])
+        return True
+
+    def exist_bpt(self, ea):
+        return ea in self.bpts
+
+    def add_bpt(self, ea, *_args):
+        if ea in self.bpts:
+            return False
+        self.bpts[ea] = {"enabled": True, "size": 0, "type": 4}
+        return True
+
+    def del_bpt(self, ea):
+        return self.bpts.pop(ea, None) is not None
+
+    def enable_bpt(self, ea, enable):
+        if ea not in self.bpts:
+            return False
+        self.bpts[ea]["enabled"] = bool(enable)
+        return True
+
+
+class _FakeFrame:
+    """ida_idd.call_stack_info_t stand-in."""
+
+    def __init__(self, callea):
+        self.callea = callea
+
+
 class TestDebug0_Breakpoints:
     """Phase 0: Breakpoint management."""
 
     def test_00_list_breakpoints(self, debug_tool_caller):
-        """List breakpoints."""
+        """A fresh database lists no breakpoints."""
         result = debug_tool_caller("dbg_list_bps")
         assert isinstance(result, dict)
-        print(f"Breakpoints: {result}")
+        assert result.get("total") == 0, result
+        assert result.get("breakpoints") == [], result
 
     def test_01_set_breakpoint(self, debug_tool_caller):
         """Set breakpoint on level3 (symbolic address resolution)."""
@@ -118,25 +197,44 @@ class TestDebug0_Breakpoints:
         assert isinstance(result, list), result
         item = result[0] if result else {}
         assert not item.get("error"), item
+        assert item.get("added") is True, item
+        assert item.get("existed") is False, item
         DebugState.breakpoint_address = item.get("ea")
 
     def test_02_list_breakpoints_after_set(self, debug_tool_caller):
-        """List breakpoints after setting."""
+        """The breakpoint set above is listed as enabled."""
+        assert DebugState.breakpoint_address, "test_01 did not record a breakpoint"
         result = debug_tool_caller("dbg_list_bps")
-        assert isinstance(result, dict)
-        assert DebugState.breakpoint_address is None or result.get("breakpoints") or result.get("items") or result
-        print(f"Breakpoints: {result}")
+        assert isinstance(result, dict), result
+        assert result.get("total") == 1, result
+        listed = result.get("breakpoints")[0]
+        assert listed.get("ea") == DebugState.breakpoint_address, listed
+        assert listed.get("enabled") is True, listed
+        assert isinstance(listed.get("type"), int), listed
 
     def test_03_enable_breakpoint(self, debug_tool_caller):
-        """Enable breakpoint."""
+        """Disable, verify, and re-enable the breakpoint."""
         if not DebugState.breakpoint_address:
             pytest.skip("No breakpoint")
 
-        result = debug_tool_caller("dbg_enable_bp", {
-            "items": [{"address": DebugState.breakpoint_address, "enable": True}]
-        })
-        assert isinstance(result, list)
-        print(f"Enable: {result}")
+        def enable(flag: bool):
+            result = debug_tool_caller("dbg_enable_bp", {
+                "items": [{"address": DebugState.breakpoint_address, "enable": flag}]
+            })
+            assert isinstance(result, list)
+            return result[0]
+
+        disabled = enable(False)
+        assert disabled.get("existed") is True, disabled
+        assert disabled.get("enabled") is False, disabled
+        listing = debug_tool_caller("dbg_list_bps")["breakpoints"][0]
+        assert listing.get("enabled") is False, listing
+
+        # leave it enabled so dbg_start suspends on it
+        enabled = enable(True)
+        assert enabled.get("enabled") is True, enabled
+        listing = debug_tool_caller("dbg_list_bps")["breakpoints"][0]
+        assert listing.get("enabled") is True, listing
 
 
 class TestDebug1_Start:
@@ -148,6 +246,8 @@ class TestDebug1_Start:
         assert isinstance(result, dict), result
         assert result.get("started") is True, result
         assert result.get("suspended") is True, result
+        # the process id is captured from the dbg_process_start notification
+        assert isinstance(result.get("pid"), int) and result["pid"] > 0, result
         DebugState.debugger_started = True
         print(f"Start: {result}")
 
@@ -155,6 +255,15 @@ class TestDebug1_Start:
         """Verify debugger state."""
         result = debug_tool_caller("dbg_regs")
         assert isinstance(result, dict)
+        names = {str(item.get("name", "")).upper() for item in result.get("registers") or []}
+        assert names & {"RIP", "EIP", "PC"}, names
+        # names come from the loaded debugger, not the 24-entry hardcoded
+        # x64 fallback the tool used before IDAPython exposed the register set
+        assert len(result.get("registers") or []) > 24, names
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            assert {"RIP", "RSP", "R8", "XMM0"} <= names, names
+        status = debug_tool_caller("dbg_status")
+        assert isinstance(status.get("pid"), int) and status["pid"] > 0, status
         print(f"Registers: {result}")
 
 
@@ -171,20 +280,25 @@ class TestDebug2_Inspection:
         print(f"Registers: {result}")
 
     def test_21_get_call_stack(self, debug_tool_caller):
-        """Frame-pointer chain must rebuild the known call chain."""
+        """The known call chain is reported innermost first."""
         if not DebugState.debugger_started:
             pytest.skip("Debugger not started")
 
         result = debug_tool_caller("dbg_callstack")
-        assert isinstance(result, (dict, list)), result
-        frames = result.get("frames") if isinstance(result, dict) else result
+        assert isinstance(result, dict), result
+        frames = result.get("frames")
         assert frames, "call stack should contain at least the current frame"
+        assert [f.get("index") for f in frames] == list(range(len(frames))), frames
         funcs = [str(f.get("func")) for f in frames]
         # innermost first: level3 <- level2 <- level1 <- main
         assert "level3" in funcs[0], funcs
         assert any(f.startswith("level2") for f in funcs), funcs
         assert any(f.startswith("level1") for f in funcs), funcs
         assert any(f.startswith("main") for f in funcs), funcs
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            # the local linux debugger unwinds itself; the frame-pointer
+            # fallback (which adds a note) must not have been needed
+            assert result.get("note") is None, result
         print(f"Call stack: {frames}")
 
     def test_22_read_mem(self, debug_tool_caller):
@@ -234,14 +348,20 @@ class TestDebug9_Cleanup:
     """Phase 9: Cleanup."""
 
     def test_90_delete_breakpoint(self, debug_tool_caller):
-        """Delete breakpoint."""
-        if not DebugState.breakpoint_address:
+        """Delete the breakpoint; it disappears from the list."""
+        if not DebugState.breakpoint_name:
             pytest.skip("No breakpoint")
 
+        # The sample is PIE: starting the process rebased the database, so
+        # the address recorded before dbg_start is stale. Resolve by name.
         result = debug_tool_caller("dbg_delete_bp", {
-            "addr": DebugState.breakpoint_address
+            "addr": DebugState.breakpoint_name
         })
         assert isinstance(result, list)
+        assert result[0].get("existed") is True, result[0]
+        assert result[0].get("deleted") is True, result[0]
+        listing = debug_tool_caller("dbg_list_bps")
+        assert listing.get("total") == 0, listing
         print(f"Delete: {result}")
 
     def test_99_exit_debugger(self, debug_tool_caller):
@@ -415,30 +535,23 @@ class TestDebugHelpers:
         assert calls == {"added": 1, "deleted": 1, "continued": 1}
 
     def test_dbg_read_mem_reports_integer_size(self, monkeypatch):
-        class FakeDbg:
+        class FakeIdd:
             @staticmethod
-            def is_debugger_on():
-                return True
+            def dbg_read_memory(_addr, size):
+                return b"\x90\x91"[:size]
 
-            @staticmethod
-            def read_dbg_memory(_addr, _size):
-                return b"\x90\x91"
-
-        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "ida_dbg", _FakeDbg())
+        monkeypatch.setattr(api_debug, "ida_idd", FakeIdd())
 
         result = api_debug.dbg_read_mem.__wrapped__([{"address": "0x401000", "size": 2}])
 
         assert result[0]["size"] == 2
         assert isinstance(result[0]["size"], int)
+        assert result[0]["hex"] == "90 91"
 
     def test_dbg_write_mem_reports_integer_size(self, monkeypatch):
-        class FakeDbg:
-            @staticmethod
-            def is_debugger_on():
-                return True
-
-            @staticmethod
-            def write_dbg_memory(_addr, data):
+        class FakeDbg(_FakeDbg):
+            def write_dbg_memory(self, _addr, data):
                 return len(data)
 
         monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
@@ -447,3 +560,324 @@ class TestDebugHelpers:
 
         assert result[0]["size"] == 2
         assert isinstance(result[0]["size"], int)
+        assert result[0]["written"] == 2
+
+    def test_dbg_write_mem_reports_failed_write(self, monkeypatch):
+        """IDAPython's write_dbg_memory returns -1 when the write fails."""
+        class FakeDbg(_FakeDbg):
+            def write_dbg_memory(self, _addr, _data):
+                return -1
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+
+        result = api_debug.dbg_write_mem.__wrapped__([{"address": "0x401000", "bytes": [0x90]}])
+
+        assert result == [{"error": "failed to write", "address": "0x401000"}]
+
+
+class TestBreakpointApi:
+    """Breakpoint tools over the IDA 9 bpt_t API (getn_bpt/get_bpt/exist_bpt)."""
+
+    @staticmethod
+    def _install(monkeypatch, bpts=None):
+        fake = _FakeDbg(bpts=bpts)
+        monkeypatch.setattr(api_debug, "ida_dbg", fake)
+        monkeypatch.setattr(api_debug, "idaapi", type("FakeIdaApi", (), {"BADADDR": -1})())
+        return fake
+
+    def test_dbg_list_bps_reports_breakpoints(self, monkeypatch):
+        """Regression: listing went through ida_dbg.get_bpt_ea(), removed in
+        IDA 9, so every database listed zero breakpoints."""
+        self._install(monkeypatch, bpts={
+            0x401000: {"enabled": True, "size": 0, "type": 4},
+            0x402000: {"enabled": False, "size": 4, "type": 1},
+        })
+
+        result = api_debug.dbg_list_bps.__wrapped__()
+
+        assert result["total"] == 2
+        assert result["breakpoints"] == [
+            {"ea": "0x401000", "enabled": True, "type": 4},
+            {"ea": "0x402000", "enabled": False, "size": 4, "type": 1},
+        ]
+
+    def test_dbg_list_bps_when_empty(self, monkeypatch):
+        self._install(monkeypatch)
+
+        assert api_debug.dbg_list_bps.__wrapped__() == {"total": 0, "breakpoints": []}
+
+    def test_dbg_delete_bp_removes_existing_breakpoint(self, monkeypatch):
+        """Regression: existence was probed with the removed get_bpt_flags(),
+        so del_bpt() was never reached and nothing was deleted."""
+        fake = self._install(monkeypatch, bpts={0x401000: {"enabled": True, "size": 0, "type": 4}})
+
+        result = api_debug.dbg_delete_bp.__wrapped__("0x401000")
+
+        assert result == [{"ea": "0x401000", "existed": True, "deleted": True}]
+        assert fake.bpts == {}
+
+    def test_dbg_delete_bp_reports_missing_breakpoint(self, monkeypatch):
+        self._install(monkeypatch)
+
+        result = api_debug.dbg_delete_bp.__wrapped__("0x409000")
+
+        assert result == [{"ea": "0x409000", "existed": False, "deleted": False}]
+
+    def test_dbg_add_bp_keeps_existing_breakpoint(self, monkeypatch):
+        self._install(monkeypatch, bpts={0x401000: {"enabled": True, "size": 0, "type": 4}})
+
+        result = api_debug.dbg_add_bp.__wrapped__("0x401000")
+
+        assert result == [{"ea": "0x401000", "existed": True, "added": False}]
+
+    def test_dbg_add_bp_creates_new_breakpoint(self, monkeypatch):
+        fake = self._install(monkeypatch)
+
+        result = api_debug.dbg_add_bp.__wrapped__("0x401000")
+
+        assert result == [{"ea": "0x401000", "existed": False, "added": True}]
+        assert fake.bpts[0x401000]["enabled"] is True
+
+    def test_dbg_enable_bp_disables_existing_breakpoint(self, monkeypatch):
+        """Regression: disabling never worked because the breakpoint was
+        never found."""
+        fake = self._install(monkeypatch, bpts={0x401000: {"enabled": True, "size": 0, "type": 4}})
+
+        result = api_debug.dbg_enable_bp.__wrapped__([
+            {"address": "0x401000", "enable": False}
+        ])
+
+        assert result == [
+            {"ea": "0x401000", "existed": True, "enabled": False, "changed": True}
+        ]
+        assert fake.bpts[0x401000]["enabled"] is False
+
+    def test_dbg_enable_bp_creates_missing_breakpoint_when_enabling(self, monkeypatch):
+        fake = self._install(monkeypatch)
+
+        result = api_debug.dbg_enable_bp.__wrapped__([
+            {"address": "0x409000", "enable": True}
+        ])
+
+        assert result == [
+            {"ea": "0x409000", "existed": True, "enabled": True, "changed": True}
+        ]
+        assert 0x409000 in fake.bpts
+
+    def test_dbg_enable_bp_cannot_disable_missing_breakpoint(self, monkeypatch):
+        self._install(monkeypatch)
+
+        result = api_debug.dbg_enable_bp.__wrapped__([
+            {"address": "0x409000", "enable": False}
+        ])
+
+        assert result[0]["existed"] is False
+        assert result[0]["enabled"] is False
+        assert result[0]["error"] == "breakpoint not found"
+
+
+class TestDebuggerIntrospection:
+    """Registers, call stack and process id through the IDA 9 API."""
+
+    def test_dbg_regs_uses_debugger_register_set(self, monkeypatch):
+        """Register names come from ida_idd.dbg_get_registers()."""
+        class FakeIdd:
+            @staticmethod
+            def dbg_get_registers():
+                return [("RAX", 0, 4, 5, None, 0), ("XMM0", 0, 4, 16, None, 0)]
+
+        class FakeDbg(_FakeDbg):
+            def get_reg_val(self, name):
+                return {"RAX": 0x41, "XMM0": bytes(range(16))}[name]
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "ida_idd", FakeIdd())
+
+        result = api_debug.dbg_regs.__wrapped__()
+
+        assert result["registers"] == [
+            {"name": "RAX", "value": "0x41"},
+            {"name": "XMM0", "value": "00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F"},
+        ]
+
+    def test_dbg_regs_falls_back_without_loaded_debugger(self, monkeypatch):
+        class FakeDbg(_FakeDbg):
+            def get_reg_val(self, name):
+                return {"RIP": 0x401000}.get(name)
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "ida_idd", None)
+
+        result = api_debug.dbg_regs.__wrapped__()
+
+        # the fallback list is used; integers are zero-padded to the
+        # narrowest plausible register width (32 bits here)
+        assert result["registers"] == [{"name": "RIP", "value": "0x00401000"}]
+
+    @staticmethod
+    def _patch_stack(monkeypatch, frames):
+        """Debugger that reports ``frames`` from collect_stack_trace()."""
+        class FakeIdd:
+            @staticmethod
+            def call_stack_t():
+                return []
+
+        class FakeDbg(_FakeDbg):
+            def get_current_thread(self):
+                return 7
+
+            def collect_stack_trace(self, tid, trace):
+                assert tid == 7
+                trace.extend(frames)
+                return bool(frames)
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "ida_idd", FakeIdd())
+        monkeypatch.setattr(api_debug.ida_shims, "func_start", lambda ea: ea)
+        monkeypatch.setattr(api_debug, "idaapi", type("FakeIdaApi", (), {
+            "BADADDR": -1, "get_func_name": staticmethod(lambda ea: f"sub_{ea:x}"),
+        })())
+
+    def test_dbg_callstack_uses_collect_stack_trace(self, monkeypatch):
+        self._patch_stack(monkeypatch, [_FakeFrame(0x401000), _FakeFrame(0x402000)])
+        monkeypatch.setattr(
+            api_debug, "_walk_fp_chain",
+            lambda *_a, **_k: pytest.fail("frame-pointer fallback must not run"),
+        )
+
+        result = api_debug.dbg_callstack.__wrapped__()
+
+        assert result == {"frames": [
+            {"index": 0, "ea": "0x401000", "func": "sub_401000"},
+            {"index": 1, "ea": "0x402000", "func": "sub_402000"},
+        ]}
+
+    def test_dbg_callstack_falls_back_when_debugger_cannot_unwind(self, monkeypatch):
+        """A debugger that cannot unwind yields an empty trace."""
+        self._patch_stack(monkeypatch, [])
+        monkeypatch.setattr(
+            api_debug, "_walk_fp_chain", lambda: [{"index": 0, "ea": "0x401000"}]
+        )
+
+        result = api_debug.dbg_callstack.__wrapped__()
+
+        assert result["frames"] == [{"index": 0, "ea": "0x401000"}]
+        assert result["note"] == "debugger could not unwind; rebuilt from frame pointers"
+
+    def test_dbg_callstack_empty_without_frames(self, monkeypatch):
+        self._patch_stack(monkeypatch, [])
+        monkeypatch.setattr(api_debug, "_walk_fp_chain", lambda: [])
+
+        assert api_debug.dbg_callstack.__wrapped__() == {
+            "frames": [], "note": "call stack unavailable or empty"
+        }
+
+    def test_dbg_start_records_pid_from_process_start_hook(self, monkeypatch):
+        """IDA 9 has no get_pid(); the id is captured from DBG_Hooks."""
+        hooked = []
+
+        class FakeDbg(_FakeDbg):
+            DBG_Hooks = None  # set below
+
+            def is_debugger_on(self):
+                return False
+
+            def load_debugger(self, name, remote):
+                return True
+
+            def start_process(self, path, args, sdir):
+                # the dbg_process_start notification arrives right after launch
+                hooked[0].dbg_process_start(4242, 4242, 0x401000, "chain", 0x555555554000, 0x2000)
+                return 1
+
+        class FakeHooks:
+            def __init__(self):
+                hooked.append(self)
+                self.hooked = False
+
+            def hook(self):
+                self.hooked = True
+                return True
+
+        FakeDbg.DBG_Hooks = FakeHooks
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "idaapi", type("FakeIdaApi", (), {
+            "BADADDR": -1, "get_input_file_path": staticmethod(lambda: "/tmp/t"),
+        })())
+        monkeypatch.setattr(api_debug, "_entry_point_ea", lambda: 0x4017a0)
+        monkeypatch.setattr(api_debug, "_wait_for_debugger_event", lambda *_a, **_k: True)
+        monkeypatch.setattr(api_debug, "_default_debugger_name", lambda: "linux")
+        monkeypatch.setattr(api_debug, "_process_hooks", None)
+        monkeypatch.setattr(api_debug, "_process_ids", {"pid": None, "tid": None})
+
+        result = api_debug.dbg_start.__wrapped__()
+
+        assert hooked and hooked[0].hooked is True
+        assert result["pid"] == 4242
+        assert api_debug._process_ids == {"pid": 4242, "tid": 4242}
+
+    def test_dbg_start_installs_hook_once(self, monkeypatch):
+        installed = []
+
+        class FakeHooks:
+            def hook(self):
+                installed.append(self)
+                return True
+
+        class FakeDbg(_FakeDbg):
+            DBG_Hooks = FakeHooks
+
+            def is_debugger_on(self):
+                return False
+
+            def load_debugger(self, _name, _remote):
+                return True
+
+            def start_process(self, _path, _args, _sdir):
+                return 1
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "idaapi", type("FakeIdaApi", (), {
+            "BADADDR": -1, "get_input_file_path": staticmethod(lambda: "/tmp/t"),
+        })())
+        monkeypatch.setattr(api_debug, "_entry_point_ea", lambda: 0x4017a0)
+        monkeypatch.setattr(api_debug, "_wait_for_debugger_event", lambda *_a, **_k: True)
+        monkeypatch.setattr(api_debug, "_default_debugger_name", lambda: "linux")
+        monkeypatch.setattr(api_debug, "_process_hooks", None)
+        monkeypatch.setattr(api_debug, "_process_ids", {"pid": None, "tid": None})
+
+        api_debug.dbg_start.__wrapped__()
+        api_debug.dbg_start.__wrapped__()
+
+        assert len(installed) == 1
+
+    def test_dbg_status_reports_hooked_pid(self, monkeypatch):
+        class FakeDbg(_FakeDbg):
+            DSTATE_SUSP = -1
+
+            def get_process_state(self):
+                return -1
+
+            def get_thread_qty(self):
+                return 1
+
+            def getn_thread(self, n):
+                return 4242
+
+            def get_current_thread(self):
+                return 4242
+
+            def get_ip_val(self):
+                return 0x401000
+
+            def get_sp_val(self):
+                return 0x7ffd0000
+
+        monkeypatch.setattr(api_debug, "ida_dbg", FakeDbg())
+        monkeypatch.setattr(api_debug, "_process_ids", {"pid": 4242, "tid": 4242})
+
+        result = api_debug.dbg_status.__wrapped__()
+
+        assert result["pid"] == 4242
+        assert result["state"] == "suspended"
+        assert result["ip"] == "0x401000"

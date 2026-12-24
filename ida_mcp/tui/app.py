@@ -20,6 +20,8 @@ from .. import bridge_client
 
 try:
     from textual.app import App, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import Horizontal, Vertical
     from textual.widgets import Footer, Header, Input, RichLog, Static, ListView, ListItem, Label
 except ImportError as exc:  # pragma: no cover - default dependency
     raise ImportError(
@@ -39,10 +41,56 @@ HELP_TEXT = """\
 //   n        rename the current function
 //   m        comment at the current function entry
 //   r        refresh sidebar (re-read function list)
-//   ESC      back to the current function view
+//   ESC      go back through browsed functions/views (first ESC leaves an input)
 //   q        quit (worker is closed if this TUI was its last user)
 // sidebar: type to filter by name, UP/DOWN to walk, ENTER to open
 """
+
+
+# ----------------------------------------------------------------------------
+# Syntax highlighting (rich Text spans; no new dependency — textual ships rich)
+# ----------------------------------------------------------------------------
+
+from rich.text import Text  # noqa: E402
+
+_ASM_MNEMONICS = {
+    "push", "pop", "mov", "movsxd", "lea", "call", "retn", "ret", "jmp",
+    "cmp", "test", "jz", "jnz", "je", "jne", "ja", "jb", "jg", "jl", "jge",
+    "jle", "jae", "jbe", "add", "sub", "xor", "and", "or", "imul", "idiv",
+    "inc", "dec", "shl", "shr", "sar", "nop", "endbr64", "leave", "int3",
+    "ud2", "loop", "cld", "std", "cmove", "cmovne", "sete", "setne", "setz",
+    "movzx", "movsx", "rep", "stosb", "lodsb", "syscall", "sysenter",
+    "lock", "xchg", "not", "neg", "mul", "div", "cdq", "cqo", "cdqe",
+}
+
+
+def _highlight(text: str, lang: Optional[str]) -> object:
+    """Colorize assembly or pseudocode listings with rich Text spans."""
+    if not text:
+        return text
+    styled = Text(text)
+    if lang == "asm":
+        styled.highlight_regex(r"^0x[0-9A-Fa-f]+", "bold cyan")
+        styled.highlight_regex(r"\b(0x[0-9A-Fa-f]+h?|\d+)\b", "yellow")
+        # comment column (IDA style: '; ...')
+        styled.highlight_regex(r";[^\n]*", "green")
+        for m in _ASM_MNEMONICS:
+            styled.highlight_regex(rf"\b{m}\b", "bold magenta")
+        # registers on x86/x64 (explicit set; a loose pattern also matched
+        # the 'x' inside hex addresses)
+        styled.highlight_regex(
+            r"\b(?:rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r1[0-5]"
+            r"|eax|ebx|ecx|edx|esi|edi|ebp|esp|eip"
+            r"|ax|bx|cx|dx|si|di|bp|sp|[abcd][lh])\b",
+            "bright_blue",
+        )
+    elif lang == "pseudo":
+        styled.highlight_regex(r"//[^\n]*", "green")
+        styled.highlight_regex(r"/\*.*?\*/", "green")
+        styled.highlight_regex(r"\b(?:int|char|void|unsigned|long|short|const|struct|static|__fastcall|bool|size_t|_DWORD|_QWORD|_BYTE|_WORD)\b", "bold cyan")
+        styled.highlight_regex(r"\b\d+\b|0x[0-9A-Fa-f]+", "yellow")
+        styled.highlight_regex(r'"[^"]*"', "yellow")
+    return styled
 
 
 class BridgeUI:
@@ -53,13 +101,26 @@ class BridgeUI:
         self.instance_id = entry.get("instance_id")
 
     def call(self, tool: str, params: Optional[dict] = None, timeout: float = 120.0) -> Any:
+        import os as _os
+        debug = _os.environ.get("IDA_MCP_TUI_DEBUG")
+        if debug:
+            import sys as _sys
+            print(f"[TUI] call {tool} {params}", file=_sys.stderr, flush=True)
         try:
-            return bridge_client.call_tool(
+            result = bridge_client.call_tool(
                 self.entry, tool, params or {}, timeout=timeout
             )
+            if debug:
+                import sys as _sys
+                preview = str(result)[:120].replace("\n", " ")
+                print(f"[TUI] -> {tool}: {preview}", file=_sys.stderr, flush=True)
+            return result
         except Exception as exc:  # noqa: BLE001 - UI boundary
             described = bridge_client.describe_error(exc)
             err = described.get("error", {})
+            if debug:
+                import sys as _sys
+                print(f"[TUI] !! {tool}: {err.get('message', str(exc))}", file=_sys.stderr, flush=True)
             return {"error": err.get("message", str(exc))}
 
     def functions(self, pattern: Optional[str] = None, count: int = 1000) -> Dict[str, Any]:
@@ -260,20 +321,28 @@ class FunctionSidebar:
 class IDATuiApp(App):
     """r2-style browsing over one worker instance."""
 
-    # q exits and closes the worker when this TUI was its last user;
-    # ctrl+q force-quits the app without closing (--keep-open semantics).
+    # All bindings are priority: without priority a focused Input (the
+    # filter box) swallows every printable key as text, so g/p/x/q all
+    # typed into the filter instead of acting — the reported "typing
+    # commands does nothing". Priority bindings run before the widget.
+    # The filter Inputs set their own priority-free behavior and accept
+    # focus loss via ESC/click.
+    # Both quit keys save and close the worker when this TUI is its last
+    # user (an interactive session ends; MCP clients can reopen). Keep the
+    # worker alive across quit only with --keep-open.
     BINDINGS = [
-        ("ctrl+q", "quit", "Quit (keep worker)"),
-        ("q", "close_and_quit", "Quit (close worker)"),
-        ("g", "seek", "Goto"),
-        ("x", "xrefs", "Xrefs"),
-        ("p", "toggle_pane", "Disasm/Pseudo"),
-        ("f", "follow", "Follow xref"),
-        ("n", "rename", "Rename"),
-        ("m", "comment", "Comment"),
-        ("G", "callgraph", "Call graph"),
-        ("b", "cfg", "CFG"),
-        ("r", "reload_sidebar", "Refresh list"),
+        Binding("ctrl+q", "close_and_quit", "Quit", priority=True),
+        Binding("q", "close_and_quit", "Quit", priority=True, show=False),
+        Binding("g", "seek", "Goto", priority=True, show=False),
+        Binding("x", "xrefs", "Xrefs", priority=True, show=False),
+        Binding("p", "toggle_pane", "Disasm/Pseudo", priority=True, show=False),
+        Binding("f", "follow", "Follow xref", priority=True, show=False),
+        Binding("n", "rename", "Rename", priority=True, show=False),
+        Binding("m", "comment", "Comment", priority=True, show=False),
+        Binding("G", "callgraph", "Call graph", priority=True, show=False),
+        Binding("b", "cfg", "CFG", priority=True, show=False),
+        Binding("r", "reload_sidebar", "Refresh list", priority=True, show=False),
+        Binding("escape", "back", "Back"),
     ]
     CSS = """
     #body { height: 1fr; }
@@ -293,13 +362,21 @@ class IDATuiApp(App):
         self.current_fn: Optional[Dict[str, Any]] = None
         self.mode = "disasm"
         self.keep_open = keep_open
+        # Browsing history: (fn, mode) snapshots walked by ESC.
+        # view is None for the function view, or a callable producing the
+        # current non-function view (xrefs/callgraph/cfg).
+        self._history: List[tuple] = []
 
     # -- layout --------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
-        with Static(id="body"):
-            with Static(id="sidebar"):
+        # Container widgets only: a Static parent silently never renders
+        # its children (the whole UI appeared blank in a real terminal
+        # while the DOM existed for query_one — which is why the pilot
+        # passed and the real app showed nothing).
+        with Horizontal(id="body"):
+            with Vertical(id="sidebar"):
                 yield Input(placeholder="filter functions...", id="sidebar-filter")
                 yield ListView(id="sidebar-list")
             yield RichLog(id="main", highlight=False, markup=False, wrap=True)
@@ -315,10 +392,11 @@ class IDATuiApp(App):
         import threading
 
         def work() -> None:
-            from functools import partial
-
             shown = self.sidebar.reload()
-            self.call_later(partial(self._apply_initial_sidebar, shown))
+            # call_from_thread is textual's thread-safe hop back to the UI
+            # loop; call_later from off the loop thread silently breaks in a
+            # real terminal (worked only under the test pilot).
+            self.call_from_thread(self._apply_initial_sidebar, shown)
 
         threading.Thread(target=work, daemon=True, name="IDA-MCP-TuiInit").start()
 
@@ -349,10 +427,10 @@ class IDATuiApp(App):
 
     # -- rendering ------------------------------------------------------------
 
-    def render_main(self, text: str) -> None:
+    def render_main(self, text: str, lang: Optional[str] = None) -> None:
         log = self.query_one("#main", RichLog)
         log.clear()
-        log.write(text)
+        log.write(_highlight(text, lang))
 
     def update_status(self, text: str) -> None:
         ident = self.ui.instance_id or "?"
@@ -361,8 +439,10 @@ class IDATuiApp(App):
             f"[{ident}] {current} ({self.mode})  |  {text}"
         )
 
-    def show_function(self, fn: Dict[str, Any]) -> None:
+    def show_function(self, fn: Dict[str, Any], *, _no_history: bool = False) -> None:
         """Open a function in the main pane (fetches off the UI thread)."""
+        if not _no_history:
+            self._push_history()
         self.current_fn = fn
         self.update_status(f"loading {fn['name']}...")
         import threading
@@ -372,18 +452,21 @@ class IDATuiApp(App):
         mode = self.mode
 
         def work() -> None:
-            text = (
-                self.ui.disasm(target) if mode == "disasm" else self.ui.decompile(target)
-            )
-            self.call_later(partial(self._apply_show, fn, text))
+            if mode == "disasm":
+                text = self.ui.disasm(target)
+                lang = "asm"
+            else:
+                text = self.ui.decompile(target)
+                lang = "pseudo"
+            self.call_from_thread(self._apply_show, fn, text, lang)
 
         threading.Thread(target=work, daemon=True, name="IDA-MCP-TuiLoad").start()
 
-    def _apply_show(self, fn: Dict[str, Any], text: str) -> None:
+    def _apply_show(self, fn: Dict[str, Any], text: str, lang: Optional[str] = None) -> None:
         # Only apply if the user hasn't moved on to another function.
         if self.current_fn is not fn:
             return
-        self.render_main(text)
+        self.render_main(text, lang)
         self.update_status("ok")
 
     # -- sidebar interaction ----------------------------------------------------
@@ -410,7 +493,7 @@ class IDATuiApp(App):
 
         def work() -> None:
             self.sidebar.apply_filter(value)
-            self.call_later(partial(self._apply_filter_result, seq))
+            self.call_from_thread(self._apply_filter_result, seq)
 
         threading.Thread(target=work, daemon=True, name="IDA-MCP-TuiFilter").start()
 
@@ -436,28 +519,65 @@ class IDATuiApp(App):
     # -- actions -----------------------------------------------------------------
 
     def action_toggle_pane(self) -> None:
+        if self._key_gated(): return
         self.mode = "pseudo" if self.mode == "disasm" else "disasm"
         if self.current_fn:
             self.show_function(self.current_fn)
 
     def action_seek(self) -> None:
+        if self._key_gated(): return
         prompt = self.query_one("#prompt", Input)
         prompt.placeholder = "goto: function name or 0xADDR"
         prompt.value = ""
         self.set_focus(prompt)
 
+    def _key_gated(self) -> bool:
+        """True when the focused Input should keep this keystroke as text."""
+        return isinstance(self.focused, Input)
+
+    def _push_history(self) -> None:
+        self._history.append((self.current_fn, self.mode))
+        if len(self._history) > 64:
+            self._history.pop(0)
+
+    def action_back(self) -> None:
+        """ESC: leave the focused input first, then walk back through the
+        browsing history (functions and views)."""
+        if isinstance(self.focused, Input):
+            # First ESC just leaves the input (keystrokes stop being eaten);
+            # a second ESC starts navigating back.
+            self.set_focus(self.query_one("#main", RichLog))
+            self.update_status("left input — ESC again to go back")
+            return
+        if not self._history:
+            self.update_status("nothing to go back to")
+            return
+        fn, mode = self._history.pop()
+        if fn is not None and fn is not self.current_fn:
+            self.mode = mode
+            self.show_function(fn, _no_history=True)
+        else:
+            # same function, previous view mode (disasm <-> pseudo)
+            self.mode = mode
+            if self.current_fn:
+                self.show_function(self.current_fn, _no_history=True)
+
     def action_reload_sidebar(self) -> None:
+        if self._key_gated(): return
         shown = self.sidebar.reload(self.sidebar.current_pattern)
         self.rebuild_sidebar()
         self.update_status(f"{shown} shown / {self.sidebar.total} total — list refreshed")
 
     def action_xrefs(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
-        self.render_main(self.ui.xrefs_to(self.current_fn["name"]))
-        self.update_status("xrefs (ESC/g to go back)")
+        self._push_history()
+        self.render_main(self.ui.xrefs_to(self.current_fn["name"]), "asm")
+        self.update_status("xrefs (ESC to go back)")
 
     def action_follow(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
         xrefs = self.ui.xrefs_to(self.current_fn["name"])
@@ -472,6 +592,7 @@ class IDATuiApp(App):
             self.update_status(f"xref {m.group(1)} outside known functions")
 
     def action_rename(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
         prompt = self.query_one("#prompt", Input)
@@ -481,6 +602,7 @@ class IDATuiApp(App):
         self.set_focus(prompt)
 
     def action_comment(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
         prompt = self.query_one("#prompt", Input)
@@ -490,25 +612,37 @@ class IDATuiApp(App):
         self.set_focus(prompt)
 
     def action_callgraph(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
-        self.render_main(self.ui.callgraph(self.current_fn["name"]))
-        self.update_status("call graph (ESC/g to go back)")
+        self._push_history()
+        self.render_main(self.ui.callgraph(self.current_fn["name"]), "asm")
+        self.update_status("call graph (ESC to go back)")
 
     def action_cfg(self) -> None:
+        if self._key_gated(): return
         if not self.current_fn:
             return
-        self.render_main(self.ui.cfg(self.current_fn["name"]))
-        self.update_status("cfg (ESC/g to go back)")
+        self._push_history()
+        self.render_main(self.ui.cfg(self.current_fn["name"]), "asm")
+        self.update_status("cfg (ESC to go back)")
 
     async def action_close_and_quit(self) -> None:
+        # 'q' must not quit while the user is typing in an Input (function
+        # names contain q); leave those keystrokes to the widget.
+        if isinstance(self.focused, Input):
+            return
         if not self.keep_open:
             from .. import lifecycle
 
             try:
-                lifecycle.close_database(
+                result = lifecycle.close_database(
                     self.ui.entry, terminate=False, save=True
                 )
+                if isinstance(result, dict) and result.get("status") == "released":
+                    # Other clients still hold leases; close leaves the
+                    # worker running for them, which is the intended split.
+                    pass
             except Exception:  # noqa: BLE001 - shutdown is best effort
                 pass
         self.exit()
@@ -545,8 +679,8 @@ class IDATuiApp(App):
 def run_tui(path: str, *, keep_open: bool = False, open_timeout: float = 300.0) -> int:
     """Open (or attach) the target and run the interactive app.
 
-    Unless keep_open is set, quitting (q) saves and closes the worker when
-    this TUI is its last user; ctrl+q leaves the worker for other clients.
+    Quitting (q or ctrl+q) saves and closes the worker when this TUI is its
+    last user; pass keep_open to leave it running for other clients.
     """
     import sys
 

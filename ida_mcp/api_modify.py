@@ -658,11 +658,9 @@ def patch_asm(
         # use32=False; 32- and 64-bit segments both assemble with use32=True
         # (inf_is_64bit() wrongly forced 16-bit encodings on x64).
         try:
-            import ida_segment
-
-            seg = ida_segment.getseg(ea)
-            if seg is not None:
-                return seg.bitness != 0  # 0 = 16-bit
+            info = ida_shims.segment_info(ea)
+            if info is not None:
+                return info["bitness"] != 0  # 0 = 16-bit
         except Exception:
             pass
         return True

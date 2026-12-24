@@ -30,14 +30,18 @@ MCP 客户端 ──stdio──▶ idamcp-hub 独立进程
   MCP 等其他客户端继续用**（或 `--keep-open`）。textual 随包默认安装；全部跑在
   宿主侧（uvx 环境）经桥调用现有工具，worker 内零新增依赖。
 - **官方 IDAPython 文档**：`ida_python_reference(query)` 基于当前 IDA 运行时构建
-  BM25 索引（约 2 万条 API 签名 + 文档字符串），版本永远匹配。
+  BM25 索引（约 2.3 万条 API 条目 + 带类型的签名），版本永远匹配。
 - **worker 进程内零第三方依赖**：桥为纯标准库实现。
 - **调试器无头可用**：`dbg_start` 自动加载本机调试器（linux/win32/macos，可传
-  `debugger="gdb"` 走远程），IDA 9 删除官方调用栈 API 后由帧指针链自动重建。
+  `debugger="gdb"` 走远程）；断点、寄存器、调用栈、进程号均走 IDA 9 SDK 的正式
+  API（`bpt_t` / `ida_idd.dbg_get_registers` / `collect_stack_trace` / `DBG_Hooks`），
+  调试器无法展开时调用栈才回退到帧指针链。
 
 ## 安装
 
-前置：IDA Pro 9.0+（含 idalib）。推荐 HCLI 一条龙（无需手填任何路径）：
+前置：IDA Pro 9.0+（含 idalib）。后端按 IDA 9.5 SDK 编写并在 9.5 上实测；9.4 弃用
+的 `func_t *`/`segment_t *` 接口一律经 `ida_shims` 调用，9.0–9.3 自动回退。推荐
+HCLI 一条龙（无需手填任何路径）：
 
 ```bash
 hcli ida install --download-id ida-pro:latest --set-default --accept-eula --yes
@@ -87,7 +91,8 @@ MCP 客户端配置（HCLI/安装器安装完成后打印同款，可直接复�
 
 首次探测成功会写入用户级配置 `~/.idapro/ida-mcp/config.conf` 缓存。
 若还没有激活的运行时：`pip install <IDA>/idalib/python/idapro-*.whl` 后运行
-`python <IDA>/py-activate-idalib.py`。
+`python <IDA>/idalib/python/py-activate-idalib.py`（IDA 9.5 位于此目录；更早的版本
+在 `<IDA>/` 根目录），或直接设置 `IDADIR` 指向 IDA 安装目录。
 
 
 ## CLI

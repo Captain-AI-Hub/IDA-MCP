@@ -17,3 +17,7 @@ dist/
 dist/
 *.i64
 *.idb
+
+# Local IDA 9.5 SDK snapshot used for the API audit (not part of the package)
+ida95-sdk-main/
+ida95-sdk-main.zip

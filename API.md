@@ -139,8 +139,11 @@
 - **Stack**：`stack_frame`、`declare_stack`、`delete_stack`
 - **Python**：`py_eval`、`py_exec_file`
 - **Debug**：`dbg_*` 系列（无头可用：`dbg_start` 自动加载本机调试器，可传
-  `debugger` 参数指定如 `gdb`；IDA 9 无官方调用栈 API，`dbg_callstack` 由
-  帧指针链（RBP/EBP/X29）重建，省略帧指针的二进制可能截断）
+  `debugger` 参数指定如 `gdb`）。断点以 `ida_dbg.bpt_t` 为准（`dbg_list_bps`
+  返回 `ea/enabled/type[/size]`），寄存器名取自 `ida_idd.dbg_get_registers`，
+  `dbg_callstack` 走 `collect_stack_trace`、仅在调试器无法展开时回退帧指针链，
+  `pid` 由 `DBG_Hooks.dbg_process_start` 捕获（`dbg_start`/`dbg_status` 返回）。
+  PIE 程序在进程启动后数据库被重基，`dbg_start` 之前取得的地址随之失效。
 - **Lifecycle**：`save_idb`、`wait_for_analysis`
 
 各工具参数以 MCP `tools/list` 的 schema 为准（`idamcp tool call <name>`
@@ -148,6 +151,14 @@
 
 ## 变更记录（契约层面）
 
+- v5.0.0：后端对齐 IDA 9.5 SDK。调试器工具改用 IDA 9 的正式 API，修复了
+  9.x 上 `dbg_list_bps` 恒为空、`dbg_delete_bp` 不删除、`dbg_enable_bp`
+  不生效、`pid` 恒为 null 的问题；`dbg_callstack` 优先使用
+  `collect_stack_trace`；`dbg_write_mem` 写失败返回 `error`；`py_eval`
+  预绑定 9.5 SDK 的全部 IDAPython 模块（不再有 `ida_enum`）；
+  `ida_python_reference` 不再收录 `typing` 别名与本项目自身的辅助函数。
+  TUI：过滤框不再吞掉命令键、语法高亮、ESC 浏览历史；`q` 与 `ctrl+q`
+  均保存并关闭 worker（`--keep-open` 保留）。
 - v0.9：删除 HTTP 传输、网关/端口注册转发、`ida://` 资源、gateway token
   与 `enable_unsafe` 门禁（工具全量开放）；MCP 仅 stdio；新增实例桥协议、
   无头 worker、共享实例清单、`open_database` 等生命周期工具与

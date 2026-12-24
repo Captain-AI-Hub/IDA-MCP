@@ -240,6 +240,14 @@ class InMemoryBuffer:
 
     def _load_segments(self):
         buf = self._buffer
+        if ida_shims is not None:
+            # get_first_seg()/get_next_seg() are deprecated since IDA 9.4.
+            for info in ida_shims.iter_segment_infos():
+                size = info["end_ea"] - info["start_ea"]
+                data = idaapi.get_bytes(info["start_ea"], size)
+                if data:
+                    buf.extend(data)
+            return
         seg = idaapi.get_first_seg()
         while seg:
             size = seg.end_ea - seg.start_ea
@@ -1629,9 +1637,7 @@ class SignatureSearcher:
         out: list[Match] = []
         ea = idaapi.inf_get_min_ea()
         max_ea = idaapi.inf_get_max_ea()
-        _bin_search = getattr(idaapi, "bin_search", None) or getattr(
-            idaapi, "bin_search3"
-        )
+        _bin_search = idaapi.bin_search
         flags = idaapi.BIN_SEARCH_NOCASE | idaapi.BIN_SEARCH_FORWARD
         while True:
             if _user_canceled():

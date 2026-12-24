@@ -10,12 +10,16 @@
   exposed with no unsafe gating (the bridge binds loopback by default).
 - Per-worker stdlib JSON-RPC bridge; shared JSON instance registry; operation
   interruption (async-exception injection + IDA native cancel) on timeouts.
-- Headless debugger works (`dbg_start` loads the platform debugger); the
-  call stack is rebuilt from frame pointers on IDA 9.
+- Headless debugger works (`dbg_start` loads the platform debugger) on the
+  IDA 9 SDK API; the call stack comes from `collect_stack_trace`, falling
+  back to a frame-pointer walk only when the debugger cannot unwind.
+- Backend targets the IDA 9.5 SDK: 9.4's deprecated `func_t *`/`segment_t *`
+  entry points are reached only through `ida_shims` (with 9.0-9.3 fallbacks),
+  and pre-9.0 API branches are gone.
 - `ida_python_reference`: BM25 index over the attached runtime's IDAPython
   modules (~21k entries).
-- pytest suite: 233 tests including a real headless debugger session on a
-  compiled ELF sample.
+- pytest suite: 279 tests including a real headless debugger session on a
+  compiled ELF sample (breakpoint list/enable/delete, registers, call stack).
 
 ## Priorities
 

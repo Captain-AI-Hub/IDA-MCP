@@ -5,11 +5,9 @@ from typing import Any, Optional
 
 # IDA module imports
 try:
-    import ida_auto  # type: ignore
     import ida_hexrays  # type: ignore
     import ida_kernwin  # type: ignore
 except ImportError:
-    ida_auto = None
     ida_hexrays = None
     ida_kernwin = None
 
@@ -29,16 +27,12 @@ def decompile_with_error(ea: int) -> tuple[Any, Optional[str]]:
     if ida_hexrays is None:
         return None, "ida_hexrays unavailable"
 
-    old_query_graph = None
     old_batch = None
-    set_query_graph = getattr(ida_auto, "set_query_graph", None) if ida_auto else None
     kernwin_cvar = getattr(ida_kernwin, "cvar", None) if ida_kernwin else None
     try:
         if kernwin_cvar is not None and hasattr(kernwin_cvar, "batch"):
             old_batch = kernwin_cvar.batch
             kernwin_cvar.batch = 1
-        if callable(set_query_graph):
-            old_query_graph = set_query_graph(0)
         failure = None
         try:
             failure = ida_hexrays.hexrays_failure_t()  # type: ignore[union-attr]
@@ -55,11 +49,6 @@ def decompile_with_error(ea: int) -> tuple[Any, Optional[str]]:
     except Exception as exc:
         return None, f"{type(exc).__name__}: {exc}"
     finally:
-        if callable(set_query_graph) and old_query_graph is not None:
-            try:
-                set_query_graph(old_query_graph)
-            except Exception:
-                pass
         if kernwin_cvar is not None and old_batch is not None:
             try:
                 kernwin_cvar.batch = old_batch

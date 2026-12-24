@@ -15,38 +15,6 @@ from typing import Annotated
 from .rpc import tool
 from .sync import idawrite
 
-# IDA module imports
-try:
-    import idaapi  # type: ignore
-    import ida_bytes  # type: ignore
-    import ida_funcs  # type: ignore
-    import ida_hexrays  # type: ignore
-    import ida_kernwin  # type: ignore
-    import ida_nalt  # type: ignore
-    import ida_name  # type: ignore
-    import ida_segment  # type: ignore
-    import ida_typeinf  # type: ignore
-    import ida_xref  # type: ignore
-    import ida_entry  # type: ignore
-    import ida_frame  # type: ignore
-    import ida_lines  # type: ignore
-    import ida_ida  # type: ignore
-except ImportError:
-    idaapi = None
-    ida_bytes = None
-    ida_funcs = None
-    ida_hexrays = None
-    ida_kernwin = None
-    ida_nalt = None
-    ida_name = None
-    ida_segment = None
-    ida_typeinf = None
-    ida_xref = None
-    ida_entry = None
-    ida_frame = None
-    ida_lines = None
-    ida_ida = None
-
 
 def _lazy_import(module_name: str):
     """Lazily import an IDA module, returning None on failure."""
@@ -54,6 +22,79 @@ def _lazy_import(module_name: str):
         return __import__(module_name)
     except Exception:
         return None
+
+
+# The IDAPython module set of the IDA 9.5 SDK, pre-bound in the py_eval
+# namespace. Modules absent from an older runtime are simply left out.
+_IDAPYTHON_MODULES = (
+    "idaapi",
+    "idautils",
+    "idc",
+    "ida_allins",
+    "ida_auto",
+    "ida_bitrange",
+    "ida_bytes",
+    "ida_dbg",
+    "ida_dirtree",
+    "ida_diskio",
+    "ida_dscu",
+    "ida_entry",
+    "ida_expr",
+    "ida_fixup",
+    "ida_fpro",
+    "ida_frame",
+    "ida_funcs",
+    "ida_gdl",
+    "ida_graph",
+    "ida_hexrays",
+    "ida_ida",
+    "ida_idaapi",
+    "ida_idc",
+    "ida_idd",
+    "ida_idp",
+    "ida_ieee",
+    "ida_indexer",
+    "ida_kcu",
+    "ida_kernwin",
+    "ida_libfuncs",
+    "ida_license",
+    "ida_lines",
+    "ida_loader",
+    "ida_lumina",
+    "ida_merge",
+    "ida_mergemod",
+    "ida_moves",
+    "ida_nalt",
+    "ida_name",
+    "ida_netnode",
+    "ida_offset",
+    "ida_pro",
+    "ida_problems",
+    "ida_range",
+    "ida_regfinder",
+    "ida_registry",
+    "ida_search",
+    "ida_segment",
+    "ida_segregs",
+    "ida_srclang",
+    "ida_strlist",
+    "ida_tryblks",
+    "ida_typeinf",
+    "ida_ua",
+    "ida_uefi",
+    "ida_undo",
+    "ida_xref",
+)
+
+
+def _idapython_namespace() -> dict:
+    """Bind every importable IDAPython module under its own name."""
+    namespace: dict = {}
+    for module_name in _IDAPYTHON_MODULES:
+        module = _lazy_import(module_name)
+        if module is not None:
+            namespace[module_name] = module
+    return namespace
 
 
 @tool
@@ -75,41 +116,9 @@ def py_eval(
         with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
             from .utils import parse_address, hex_addr
 
-            exec_globals = {
-                "__builtins__": __builtins__,
-                "idaapi": idaapi,
-                "idautils": _lazy_import("idautils"),
-                "ida_allins": _lazy_import("ida_allins"),
-                "ida_auto": _lazy_import("ida_auto"),
-                "ida_bytes": ida_bytes,
-                "ida_dbg": _lazy_import("ida_dbg"),
-                "ida_entry": ida_entry,
-                "ida_expr": _lazy_import("ida_expr"),
-                "ida_frame": ida_frame,
-                "ida_funcs": ida_funcs,
-                "ida_gdl": _lazy_import("ida_gdl"),
-                "ida_graph": _lazy_import("ida_graph"),
-                "ida_hexrays": ida_hexrays,
-                "ida_ida": ida_ida,
-                "ida_idd": _lazy_import("ida_idd"),
-                "ida_idp": _lazy_import("ida_idp"),
-                "ida_kernwin": ida_kernwin,
-                "ida_lines": ida_lines,
-                "ida_loader": _lazy_import("ida_loader"),
-                "ida_nalt": ida_nalt,
-                "ida_name": ida_name,
-                "ida_netnode": _lazy_import("ida_netnode"),
-                "ida_pro": _lazy_import("ida_pro"),
-                "ida_search": _lazy_import("ida_search"),
-                "ida_segment": ida_segment,
-                "ida_strlist": _lazy_import("ida_strlist"),
-                "ida_typeinf": ida_typeinf,
-                "ida_ua": _lazy_import("ida_ua"),
-                "ida_xref": ida_xref,
-                "ida_enum": _lazy_import("ida_enum"),
-                "parse_address": parse_address,
-                "hex_addr": hex_addr,
-            }
+            exec_globals: dict = {"__builtins__": __builtins__}
+            exec_globals.update(_idapython_namespace())
+            exec_globals.update({"parse_address": parse_address, "hex_addr": hex_addr})
 
             result_value = None
             exec_locals = {}

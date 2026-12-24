@@ -298,9 +298,10 @@ def launch_headless(target_path: str, *, timeout: float = OPEN_TIMEOUT_SECONDS) 
         return {
             "error": (
                 "IDA's Python cannot 'import idapro' yet. Install the idalib "
-                "bindings into it (pip install <IDA>/idalib/python/idapro-*.whl "
-                f"&& python <IDA>/py-activate-idalib.py, using the interpreter "
-                "configured as 'ida_python'), then retry."
+                "bindings into the interpreter configured as 'ida_python' "
+                "(pip install <IDA>/idalib/python/idapro-*.whl), activate them "
+                "(python <IDA>/idalib/python/py-activate-idalib.py, or set "
+                "IDADIR to the IDA install directory), then retry."
             )
         }
 

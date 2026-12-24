@@ -160,27 +160,12 @@ def _named_type_exists(name: str) -> bool:
 
 
 def _apply_named_type(name: str, tinfo: Any, existed: bool) -> tuple[bool, List[str]]:
-    ok = False
-    set_errors: List[str] = []
-
+    """Save tinfo as a named local type via tinfo_t.set_named_type()."""
     try:
-        flags = getattr(ida_typeinf, 'NTF_REPLACE', 0) if existed else 0
-        ok = bool(ida_typeinf.set_named_type(idaapi.cvar.idati, name, flags, tinfo, 0))  # type: ignore
-    except AttributeError as e:
-        set_errors.append(f"set_named_type: {e}")
+        flags = ida_typeinf.NTF_REPLACE if existed else 0
+        return bool(tinfo.set_named_type(None, name, flags)), []
     except Exception as e:
-        set_errors.append(f"set_named_type: {e}")
-    
-    # method 2: tinfo_t.set_named_type (IDA 9.x)
-    if not ok:
-        try:
-            ok = bool(tinfo.set_named_type(None, name, ida_typeinf.NTF_REPLACE if existed else 0))  # type: ignore
-        except AttributeError:
-            pass
-        except Exception as e:
-            set_errors.append(f"tinfo.set_named_type: {e}")
-
-    return bool(ok), set_errors
+        return False, [f"tinfo.set_named_type: {e}"]
 
 
 def _load_named_type(name: str) -> Any:
@@ -393,11 +378,8 @@ def set_function_prototype(
     # apply type
     try:
         applied = idaapi.apply_tinfo(start_ea, tinfo, idaapi.TINFO_DEFINITE)
-    except Exception:
-        try:
-            applied = idaapi.apply_tinfo2(start_ea, tinfo, idaapi.TINFO_DEFINITE)  # type: ignore
-        except Exception as e:
-            return {"error": f"apply failed: {e}"}
+    except Exception as e:
+        return {"error": f"apply failed: {e}"}
     
     # get new type
     new_decl = None
@@ -591,11 +573,8 @@ def set_global_variable_type(
     # apply
     try:
         applied = idaapi.apply_tinfo(ea, tinfo, idaapi.TINFO_DEFINITE)
-    except Exception:
-        try:
-            applied = idaapi.apply_tinfo2(ea, tinfo, idaapi.TINFO_DEFINITE)  # type: ignore
-        except Exception as e:
-            return {"error": f"apply failed: {e}"}
+    except Exception as e:
+        return {"error": f"apply failed: {e}"}
     
     # get new type
     new_type_str = None

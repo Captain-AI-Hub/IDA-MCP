@@ -1,5 +1,11 @@
 """Debugger API - debugger controls (unsafe).
 
+Written against the IDA 9 debugger SDK: breakpoints are ``ida_dbg.bpt_t``
+objects (``getn_bpt``/``get_bpt``/``add_bpt``/``enable_bpt``/``del_bpt``),
+register names and process memory come from the ``ida_idd`` wrappers, the
+call stack from ``ida_dbg.collect_stack_trace`` and the process id from
+``DBG_Hooks`` notifications.
+
 Provides tools:
     - dbg_regs  get registers
     - dbg_callstack  get call stack
@@ -33,11 +39,13 @@ try:
     import ida_funcs  # type: ignore
     import ida_dbg  # type: ignore
     import ida_ida  # type: ignore
+    import ida_idd  # type: ignore
 except ImportError:
     idaapi = None
     ida_funcs = None
     ida_dbg = None
     ida_ida = None
+    ida_idd = None
 
 _MAX_DEBUG_REGIONS = 64
 _MAX_DEBUG_MEMORY_BYTES = 4096
@@ -57,30 +65,47 @@ def _default_debugger_name() -> str:
 def _read_dbg_memory(ea: int, size: int) -> Optional[bytes]:
     """Read memory of the debugged process; returns bytes or None.
 
-    Prefers ``ida_idd.dbg_read_memory(ea, size)`` (the idc-style wrapper that
-    works under idalib), then the legacy 2-arg ``ida_dbg.read_dbg_memory``
-    from IDA 7/8.
+    ``ida_idd.dbg_read_memory`` is the IDAPython wrapper around the raw
+    ``read_dbg_memory(ea, buffer, size)`` SDK call.
     """
+    if ida_idd is None:
+        return None
     try:
-        import ida_idd  # type: ignore
-
-        if hasattr(ida_idd, "dbg_read_memory"):
-            data = ida_idd.dbg_read_memory(ea, size)
-            if data is not None:
-                return bytes(data)
-    except Exception:  # noqa: BLE001 - fall through to legacy forms
-        pass
-    try:
-        data = ida_dbg.read_dbg_memory(ea, size)  # type: ignore
-        if isinstance(data, (bytes, bytearray)):
-            return bytes(data)
-    except TypeError:
-        # IDA 9 ida_dbg.read_dbg_memory is the 3-arg void* form; the
-        # ida_idd wrapper above already covered it.
-        pass
+        data = ida_idd.dbg_read_memory(ea, size)
     except Exception:  # noqa: BLE001
         return None
-    return None
+    return bytes(data) if data is not None else None
+
+
+def _register_names() -> List[str]:
+    """Register names of the loaded debugger; empty when none is loaded."""
+    if ida_idd is None:
+        return []
+    try:
+        info = ida_idd.dbg_get_registers()
+        if info:
+            return [str(entry[0]) for entry in info]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _format_reg_value(value: Any) -> str:
+    """Hex string for integers and vector register bytes, repr otherwise."""
+    if isinstance(value, (bytes, bytearray)):
+        return " ".join(f"{byte:02X}" for byte in value)
+    return repr(value)
+
+
+def _reg_width_bits(value: int) -> int:
+    """Hex digit width for an integer register value (8/16/32/64 bits)."""
+    if value > 0xFFFFFFFF:
+        return 64
+    if value > 0xFFFF:
+        return 32
+    if value > 0xFF:
+        return 16
+    return 8
 
 
 def _entry_point_ea() -> Optional[int]:
@@ -104,10 +129,20 @@ def _entry_point_ea() -> Optional[int]:
     return None
 
 
+def _get_breakpoint(address: int):
+    """bpt_t describing the breakpoint at address, or None."""
+    try:
+        bpt = ida_dbg.bpt_t()
+        if ida_dbg.get_bpt(address, bpt):
+            return bpt
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _breakpoint_exists(address: int) -> bool:
     try:
-        if hasattr(ida_dbg, 'get_bpt_flags'):
-            return ida_dbg.get_bpt_flags(address) != -1  # type: ignore
+        return bool(ida_dbg.exist_bpt(address))
     except Exception:
         pass
     return False
@@ -115,11 +150,45 @@ def _breakpoint_exists(address: int) -> bool:
 
 def _delete_breakpoint(address: int) -> bool:
     try:
-        if hasattr(ida_dbg, 'del_bpt'):
-            return bool(ida_dbg.del_bpt(address))
+        return bool(ida_dbg.del_bpt(address))
     except Exception:
         pass
     return False
+
+
+# Process/thread id of the debugged process. IDA 9 has no get_pid(); the ids
+# only arrive as DBG_Hooks notifications, so dbg_start installs the hook
+# below before launching the process.
+_process_ids: Dict[str, Optional[int]] = {"pid": None, "tid": None}
+_process_hooks: Any = None
+
+
+def _ensure_process_hooks() -> Any:
+    """Install the hook that records process/thread ids (once per worker)."""
+    global _process_hooks
+    if _process_hooks is not None or ida_dbg is None:
+        return _process_hooks
+    try:
+
+        class _ProcessHooks(ida_dbg.DBG_Hooks):  # type: ignore[misc]
+            def dbg_process_start(self, pid, tid, ea, modinfo_name, modinfo_base, modinfo_size):
+                _process_ids.update(pid=int(pid), tid=int(tid))
+                return 0
+
+            def dbg_process_attach(self, pid, tid, ea, modinfo_name, modinfo_base, modinfo_size):
+                _process_ids.update(pid=int(pid), tid=int(tid))
+                return 0
+
+            def dbg_process_exit(self, pid, tid, ea, exit_code):
+                _process_ids.update(pid=None, tid=None)
+                return 0
+
+        _process_hooks = _ProcessHooks()
+        _process_hooks.hook()
+    except Exception:  # noqa: BLE001 - ids stay unknown
+        _process_hooks = None
+    return _process_hooks
+
 
 def _wait_for_debugger_event(timeout_ms: int = 1000) -> bool:
     """Wait for debugger events and handle them. Returns whether the debugger is suspended."""
@@ -130,12 +199,10 @@ def _wait_for_debugger_event(timeout_ms: int = 1000) -> bool:
     
     while (time.time() - start) < timeout_sec:
         try:
-            # try waiting for a debugger event
-            if hasattr(ida_dbg, 'wait_for_next_event'):
-                # briefly wait for event (10ms)
-                event = ida_dbg.wait_for_next_event(ida_dbg.WFNE_SUSP, 10)
-                if event:
-                    return True
+            # briefly wait for a suspended event (10ms)
+            event = ida_dbg.wait_for_next_event(ida_dbg.WFNE_SUSP, 10)
+            if event:
+                return True
             
             # check debugger state
             if ida_dbg.is_debugger_on():
@@ -172,14 +239,9 @@ def dbg_regs() -> dict:
         return {"error": "cannot determine debugger state"}
     
     regs: List[dict] = []
-    names: List[str] = []
     
-    # try to get register names
-    try:
-        if hasattr(ida_dbg, 'get_dbg_reg_names'):
-            names = list(ida_dbg.get_dbg_reg_names())  # type: ignore
-    except Exception:
-        pass
+    # register names of the loaded debugger
+    names = _register_names()
     
     # if no names available, fall back to common x64 registers
     if not names:
@@ -193,17 +255,10 @@ def dbg_regs() -> dict:
             if v is None:
                 continue
             if isinstance(v, int):
-                bits = 8
-                if v > 0xFFFFFFFF:
-                    bits = 64
-                elif v > 0xFFFF:
-                    bits = 32
-                elif v > 0xFF:
-                    bits = 16
-                width = bits // 4
+                width = _reg_width_bits(v) // 4
                 regs.append({"name": n, "value": f"0x{v:0{width}X}"})
             else:
-                regs.append({"name": n, "value": repr(v)})
+                regs.append({"name": n, "value": _format_reg_value(v)})
         except Exception:
             continue
     
@@ -232,11 +287,41 @@ def _arch_frame_regs():
     return None
 
 
+def _stack_frame(idx: int, ea: int) -> dict:
+    """One call stack frame: its address and the function containing it."""
+    entry = {"index": idx, "ea": hex_addr(ea)}
+    try:
+        fstart = ida_shims.func_start(ea)
+        if fstart is not None:
+            entry["func"] = idaapi.get_func_name(fstart)
+    except Exception:  # noqa: BLE001
+        pass
+    return entry
+
+
+def _collect_stack_trace(max_frames: int = 64) -> List[dict]:
+    """Call stack through ida_dbg.collect_stack_trace(); empty on failure."""
+    if ida_idd is None:
+        return []
+    try:
+        trace = ida_idd.call_stack_t()
+        if not ida_dbg.collect_stack_trace(ida_dbg.get_current_thread(), trace):
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+    frames: List[dict] = []
+    for idx, info in enumerate(trace):
+        if idx >= max_frames:
+            break
+        frames.append(_stack_frame(idx, int(info.callea)))
+    return frames
+
+
 def _walk_fp_chain(max_frames: int = 64) -> List[dict]:
     """Rebuild the call stack by following the frame-pointer chain.
 
-    IDA 9 removed ``ida_dbg.get_call_stack``/``walk_stack`` without a
-    replacement, so on a suspended process we read [fp] = saved fp and
+    Fallback for debuggers that cannot unwind (collect_stack_trace came
+    back empty): on a suspended process we read [fp] = saved fp and
     [fp+ptr] = return address ourselves. Sanity checks (chain must move up
     monotonically and stay near the stack pointer) filter binaries compiled
     with omitted frame pointers.
@@ -288,17 +373,7 @@ def _walk_fp_chain(max_frames: int = 64) -> List[dict]:
             break
         fp = saved_fp
 
-    frames: List[dict] = []
-    for idx, ea in enumerate(addresses):
-        entry = {"index": idx, "ea": hex_addr(ea)}
-        try:
-            fstart = ida_shims.func_start(ea)
-            if fstart is not None:
-                entry["func"] = idaapi.get_func_name(fstart)
-        except Exception:  # noqa: BLE001
-            pass
-        frames.append(entry)
-    return frames
+    return [_stack_frame(idx, ea) for idx, ea in enumerate(addresses)]
 
 
 @tool
@@ -306,84 +381,28 @@ def _walk_fp_chain(max_frames: int = 64) -> List[dict]:
 def dbg_callstack() -> dict:
     """Get current call stack (requires active debugger).
 
-    Uses the official stack APIs when present (IDA 7/8) and otherwise
-    reconstructs the chain from frame pointers (IDA 9)."""
+    Collected with the SDK's ``collect_stack_trace``; a debugger that cannot
+    unwind falls back to walking the frame-pointer chain."""
     try:
         if not ida_dbg.is_debugger_on():
             return {"frames": [], "note": "debugger not active"}
     except Exception:
         return {"error": "cannot determine debugger state"}
     
-    frames: List[dict] = []
-    collected = False
+    frames = _collect_stack_trace()
+    note = None
+    if not frames:
+        frames = _walk_fp_chain()
+        if frames:
+            note = "debugger could not unwind; rebuilt from frame pointers"
     
-    # prefer official API
-    try:
-        if hasattr(ida_dbg, 'get_call_stack'):
-            stk = ida_dbg.get_call_stack()  # type: ignore
-            for idx, item in enumerate(stk or []):
-                try:
-                    ea = int(getattr(item, 'ea', 0))
-                    func_name = None
-                    try:
-                        fstart = ida_shims.func_start(ea)
-                        if fstart is not None:
-                            func_name = idaapi.get_func_name(fstart)
-                    except Exception:
-                        func_name = None
-                    frames.append({
-                        'index': idx,
-                        'ea': hex_addr(ea),
-                        'func': func_name,
-                    })
-                except Exception:
-                    continue
-            if frames:
-                collected = True
-    except Exception:
-        pass
-    
-    # fallback: walk_stack
-    if not collected:
-        try:
-            if hasattr(ida_dbg, 'walk_stack'):
-                def _cb(entry):
-                    try:
-                        ea = int(getattr(entry, 'ea', 0))
-                        func_name = None
-                        try:
-                            fstart = ida_shims.func_start(ea)
-                            if fstart is not None:
-                                func_name = idaapi.get_func_name(fstart)
-                        except Exception:
-                            func_name = None
-                        frames.append({
-                            'index': len(frames),
-                            'ea': hex_addr(ea),
-                            'func': func_name,
-                        })
-                    except Exception:
-                        return False
-                    return True
-                ida_dbg.walk_stack(_cb)  # type: ignore
-                if frames:
-                    collected = True
-        except Exception:
-            pass
-    
-    if not collected:
-        # IDA 9 fallback: rebuild the chain from RBP/EBP/X29 frame pointers.
-        try:
-            frames = _walk_fp_chain()
-            if frames:
-                collected = True
-        except Exception:  # noqa: BLE001
-            pass
+    if not frames:
+        return {"frames": [], "note": "call stack unavailable or empty"}
 
-    if not collected:
-        return {"frames": [], "note": "call stack API unavailable or empty"}
-
-    return {"frames": frames}
+    result = {"frames": frames}
+    if note:
+        result["note"] = note
+    return result
 
 
 # ============================================================================
@@ -396,7 +415,6 @@ def dbg_list_bps() -> dict:
     """List all breakpoints (works without active debugger)."""
     # note: breakpoints can exist while the debugger is not running, so skip is_debugger_on() check
     bps: List[dict] = []
-    qty = 0
     
     try:
         qty = ida_dbg.get_bpt_qty()
@@ -405,50 +423,24 @@ def dbg_list_bps() -> dict:
     
     for i in range(qty):
         try:
-            ea = ida_dbg.get_bpt_ea(i)  # type: ignore
+            bpt = ida_dbg.bpt_t()
+            if not ida_dbg.getn_bpt(i, bpt):
+                continue
         except Exception:
             continue
-        if ea in (None, idaapi.BADADDR):
-            continue
+        ea = int(bpt.ea)
+        if ea == idaapi.BADADDR:
+            continue  # e.g. a source-level breakpoint without an address
         
-        info: dict = {'ea': hex_addr(ea)}
+        info: dict = {'ea': hex_addr(ea), 'enabled': bool(bpt.enabled())}
         
-        # flags / enabled
-        flags = None
-        try:
-            if hasattr(ida_dbg, 'get_bpt_attr'):
-                flags = ida_dbg.get_bpt_attr(ea, ida_dbg.BPTATTR_FLAGS)  # type: ignore
-            elif hasattr(ida_dbg, 'get_bpt_flags'):
-                flags = ida_dbg.get_bpt_flags(ea)  # type: ignore
-        except Exception:
-            flags = None
+        # size (0 for software breakpoints)
+        size = int(bpt.size)
+        if size > 0:
+            info['size'] = size
         
-        enabled = None
-        try:
-            if flags is not None and hasattr(ida_dbg, 'BPT_ENABLED'):
-                enabled = bool(flags & ida_dbg.BPT_ENABLED)  # type: ignore
-        except Exception:
-            enabled = None
-        if enabled is not None:
-            info['enabled'] = enabled
-        
-        # size
-        try:
-            if hasattr(ida_dbg, 'get_bpt_attr'):
-                sz = ida_dbg.get_bpt_attr(ea, ida_dbg.BPTATTR_SIZE)  # type: ignore
-                if isinstance(sz, int) and sz > 0:
-                    info['size'] = int(sz)
-        except Exception:
-            pass
-        
-        # type
-        try:
-            if hasattr(ida_dbg, 'get_bpt_attr'):
-                tp = ida_dbg.get_bpt_attr(ea, ida_dbg.BPTATTR_TYPE)  # type: ignore
-                if isinstance(tp, int):
-                    info['type'] = int(tp)
-        except Exception:
-            pass
+        # type (ida_idd.BPT_SOFT / BPT_EXEC / BPT_WRITE / ...)
+        info['type'] = int(bpt.type)
         
         bps.append(info)
     
@@ -470,12 +462,20 @@ def dbg_start(
 ) -> dict:
     """Start the debugger on the current input file. The local debugger is
     loaded automatically; without any existing breakpoints a temporary
-    entry-point breakpoint suspends the process at a deterministic point."""
+    entry-point breakpoint suspends the process at a deterministic point.
+    For PIE images the database is rebased to the runtime load address when
+    the process starts, so addresses taken before dbg_start are stale
+    afterwards: pass symbol names, or re-read addresses."""
     try:
         if ida_dbg.is_debugger_on():
             return {"started": False, "note": "debugger already running"}
     except Exception:
         pass
+
+    # The process id arrives as a dbg_process_start notification, so the
+    # hook must be in place before the process is launched.
+    _ensure_process_hooks()
+    _process_ids.update(pid=None, tid=None)
 
     name = str(debugger or "").strip() or _default_debugger_name()
     try:
@@ -516,13 +516,6 @@ def dbg_start(
     suspended = False
 
     if ok:
-        try:
-            state = ida_dbg.get_process_state()
-            if state:
-                pid = getattr(state, 'pid', None)
-        except Exception:
-            pid = None
-
         # wait for debugger to suspend
         suspended = _wait_for_debugger_event(2000)
 
@@ -532,6 +525,8 @@ def dbg_start(
                     suspended = True
             except Exception:
                 pass
+
+        pid = _process_ids["pid"]
 
     result = {"started": ok, "pid": pid, "suspended": suspended, "debugger": name}
     if entry_bpt:
@@ -569,25 +564,12 @@ def dbg_continue() -> dict:
     
     cont_ok = False
     errors: List[str] = []
-    tried = False
     
     try:
-        if hasattr(ida_dbg, 'continue_process'):
-            tried = True
-            cont_ok = bool(ida_dbg.continue_process())
+        cont_ok = bool(ida_dbg.continue_process())
     except Exception as e:
         errors.append(f"continue_process: {e}")
     
-    if not cont_ok:
-        try:
-            if hasattr(ida_dbg, 'continue_execution'):
-                tried = True
-                cont_ok = bool(ida_dbg.continue_execution())  # type: ignore
-        except Exception as e:
-            errors.append(f"continue_execution: {e}")
-    
-    if not tried:
-        return {"error": "no continue API available"}
     if not cont_ok and errors:
         return {"continued": False, "note": "; ".join(errors)[:200]}
     
@@ -621,46 +603,26 @@ def dbg_run_to(
     
     # try request_run_to
     try:
-        if hasattr(ida_dbg, 'request_run_to'):
-            requested = bool(ida_dbg.request_run_to(address))
-            if not requested:
-                notes.append('request_run_to returned False')
-        else:
-            notes.append('request_run_to unavailable')
+        requested = bool(ida_dbg.request_run_to(address))
+        if not requested:
+            notes.append('request_run_to returned False')
     except Exception as e:
         notes.append(f'request_run_to error: {e}')
     
-    # fallback: set temporary breakpoint
+    # fallback: set temporary breakpoint (add_bpt defaults to BPT_DEFAULT)
     if not requested:
         try:
-            has_bp = _breakpoint_exists(address)
-            
-            if not has_bp and hasattr(ida_dbg, 'add_bpt'):
-                try:
-                    added = False
-                    if hasattr(ida_dbg, 'BPT_DEFAULT'):
-                        added = bool(ida_dbg.add_bpt(address, 0, ida_dbg.BPT_DEFAULT))  # type: ignore
-                    if not added:
-                        added = bool(ida_dbg.add_bpt(address, 0))
-                    if not added:
-                        added = bool(ida_dbg.add_bpt(address))
-                    used_temp_bpt = bool(added)
-                except Exception as e:
-                    notes.append(f'add_bpt error: {e}')
-        except Exception:
-            notes.append('temp breakpoint fallback failed')
+            if not _breakpoint_exists(address):
+                used_temp_bpt = bool(ida_dbg.add_bpt(address))
+        except Exception as e:
+            notes.append(f'add_bpt error: {e}')
     
     # continue execution
     continued = False
     suspended = False
     cleaned_temp_bpt = None
     try:
-        if hasattr(ida_dbg, 'continue_process'):
-            continued = bool(ida_dbg.continue_process())
-        elif hasattr(ida_dbg, 'continue_execution'):
-            continued = bool(ida_dbg.continue_execution())  # type: ignore
-        else:
-            notes.append('no continue API')
+        continued = bool(ida_dbg.continue_process())
     except Exception as e:
         notes.append(f'continue error: {e}')
 
@@ -731,24 +693,7 @@ def _set_breakpoint_single(query: str) -> dict:
     added = False
     if not existed:
         try:
-            if hasattr(ida_dbg, 'add_bpt'):
-                if hasattr(ida_dbg, 'BPT_DEFAULT'):
-                    added = bool(ida_dbg.add_bpt(address, 0, ida_dbg.BPT_DEFAULT))  # type: ignore
-                if not added:
-                    try:
-                        added = bool(ida_dbg.add_bpt(address, 0))
-                    except Exception:
-                        pass
-                if not added:
-                    try:
-                        added = bool(ida_dbg.add_bpt(address))
-                    except Exception:
-                        pass
-            if not added and hasattr(ida_dbg, 'set_bpt'):
-                try:
-                    added = bool(ida_dbg.set_bpt(address))  # type: ignore
-                except Exception as e:
-                    notes.append(f'set_bpt error: {e}')
+            added = bool(ida_dbg.add_bpt(address))
         except Exception as e:
             notes.append(f'add_bpt error: {e}')
     
@@ -803,10 +748,7 @@ def _delete_breakpoint_single(query: str) -> dict:
     deleted = False
     if existed:
         try:
-            if hasattr(ida_dbg, 'del_bpt'):
-                deleted = _delete_breakpoint(address)
-            else:
-                notes.append('no del_bpt API')
+            deleted = _delete_breakpoint(address)
         except Exception as e:
             notes.append(f'del_bpt error: {e}')
     
@@ -858,28 +800,14 @@ def _enable_breakpoint_single(address: int, enable: bool) -> dict:
         return {"error": "BADADDR"}
     
     notes: List[str] = []
-    existed = False
-    flags = None
-    
-    try:
-        if hasattr(ida_dbg, 'get_bpt_flags'):
-            flags = ida_dbg.get_bpt_flags(address)  # type: ignore
-            existed = flags != -1
-    except Exception:
-        existed = False
+    existed = _breakpoint_exists(address)
     
     changed = False
     
     # if enabling and breakpoint does not exist -> create it
     if enable and not existed:
         try:
-            added = False
-            if hasattr(ida_dbg, 'add_bpt'):
-                if hasattr(ida_dbg, 'BPT_DEFAULT'):
-                    added = bool(ida_dbg.add_bpt(address, 0, ida_dbg.BPT_DEFAULT))  # type: ignore
-                if not added:
-                    added = bool(ida_dbg.add_bpt(address, 0))
-            if added:
+            if ida_dbg.add_bpt(address):
                 existed = True
                 changed = True
         except Exception as e:
@@ -888,22 +816,14 @@ def _enable_breakpoint_single(address: int, enable: bool) -> dict:
     # toggle enabled state
     if existed:
         try:
-            if hasattr(ida_dbg, 'enable_bpt'):
-                ok = ida_dbg.enable_bpt(address, enable)
-                if ok:
-                    changed = True
+            if ida_dbg.enable_bpt(address, enable):
+                changed = True
         except Exception as e:
             notes.append(f'enable_bpt error: {e}')
     
-    # read final state
-    enabled_now = enable if existed else False
-    try:
-        if hasattr(ida_dbg, 'get_bpt_flags'):
-            flags2 = ida_dbg.get_bpt_flags(address)  # type: ignore
-            if flags2 is not None and flags2 != -1 and hasattr(ida_dbg, 'BPT_ENABLED'):
-                enabled_now = bool(flags2 & ida_dbg.BPT_ENABLED)  # type: ignore
-    except Exception:
-        pass
+    # read final state from the breakpoint itself
+    bpt = _get_breakpoint(address) if existed else None
+    enabled_now = bool(bpt.enabled()) if bpt is not None else False
     
     result: dict = {
         'ea': hex_addr(address),
@@ -935,25 +855,12 @@ def dbg_step_into() -> dict:
     
     step_ok = False
     errors: List[str] = []
-    tried = False
     
     try:
-        if hasattr(ida_dbg, 'step_into'):
-            tried = True
-            step_ok = bool(ida_dbg.step_into())
+        step_ok = bool(ida_dbg.step_into())
     except Exception as e:
         errors.append(f"step_into: {e}")
     
-    if not step_ok and not tried:
-        try:
-            if hasattr(ida_dbg, 'request_step_into'):
-                tried = True
-                step_ok = bool(ida_dbg.request_step_into())
-        except Exception as e:
-            errors.append(f"request_step_into: {e}")
-    
-    if not tried:
-        return {"error": "no step_into API available"}
     if not step_ok and errors:
         return {"stepped": False, "note": "; ".join(errors)[:200]}
     
@@ -972,25 +879,12 @@ def dbg_step_over() -> dict:
     
     step_ok = False
     errors: List[str] = []
-    tried = False
     
     try:
-        if hasattr(ida_dbg, 'step_over'):
-            tried = True
-            step_ok = bool(ida_dbg.step_over())
+        step_ok = bool(ida_dbg.step_over())
     except Exception as e:
         errors.append(f"step_over: {e}")
     
-    if not step_ok and not tried:
-        try:
-            if hasattr(ida_dbg, 'request_step_over'):
-                tried = True
-                step_ok = bool(ida_dbg.request_step_over())
-        except Exception as e:
-            errors.append(f"request_step_over: {e}")
-    
-    if not tried:
-        return {"error": "no step_over API available"}
     if not step_ok and errors:
         return {"stepped": False, "note": "; ".join(errors)[:200]}
     
@@ -1122,7 +1016,12 @@ def dbg_write_mem(
         
         try:
             byte_data = bytes(data)
+            # IDAPython's wrapper returns the number of bytes written (-1 or
+            # None when the write failed).
             written = ida_dbg.write_dbg_memory(address, byte_data)
+            if written is None or (isinstance(written, int) and written < 0):
+                results.append({"error": "failed to write", "address": hex_addr(address)})
+                continue
 
             results.append({
                 "address": hex_addr(address),
@@ -1164,10 +1063,9 @@ def dbg_status() -> dict:
         result["state"] = None
         result.setdefault("notes", []).append(f"get_process_state: {e}")
 
-    try:
-        result["pid"] = int(ida_dbg.get_pid())
-    except Exception:
-        result["pid"] = None
+    # the id was recorded by the dbg_process_start hook installed in dbg_start
+    pid = _process_ids["pid"]
+    result["pid"] = int(pid) if pid is not None else None
 
     try:
         threads = []
@@ -1237,11 +1135,7 @@ def dbg_thread_regs(
     def _read_current_thread_regs() -> List[dict]:
         reg_names = wanted
         if reg_names is None:
-            try:
-                if hasattr(ida_dbg, "get_dbg_reg_names"):
-                    reg_names = list(ida_dbg.get_dbg_reg_names())  # type: ignore
-            except Exception:
-                reg_names = None
+            reg_names = _register_names()
         if not reg_names:
             reg_names = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
                          "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
