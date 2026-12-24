@@ -55,5 +55,6 @@ front-end over the same workers/bridge (the `uvx` side, not inside the worker):
 ## Non-goals
 
 - No HTTP/SSE transport, no gateway/proxy resurrection.
-- No GUI plugin, no PySide6/Qt anywhere in this repository (incl. the TUI —
-  terminal rendering only).
+- No PySide6/Qt anywhere in this repository (incl. the TUI — terminal
+  rendering only; the optional IDA-side bridge plugin restored in v5.1.0 is
+  stdlib-only).

@@ -1,0 +1,65 @@
+name: Package HCLI plugin
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to receive main.zip (e.g. v5.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-hcli-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Build HCLI archive
+        run: python scripts/package_hcli.py --output dist/main.zip
+
+      - name: Verify archive layout
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import zipfile
+          from pathlib import Path
+
+          with zipfile.ZipFile(Path("dist/main.zip")) as zf:
+              names = set(zf.namelist())
+              assert "ida-plugin.json" in names
+              assert "ida_mcp.py" in names
+              assert "ida_mcp/__init__.py" in names
+              assert not any(name.startswith("IDA-MCP-") for name in names)
+              manifest = json.loads(zf.read("ida-plugin.json"))
+              print(f"Verified {manifest['plugin']['name']}=={manifest['plugin']['version']}")
+          PY
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$RELEASE_TAG" dist/main.zip --repo "$GITHUB_REPOSITORY" --clobber

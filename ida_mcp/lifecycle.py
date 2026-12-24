@@ -440,9 +440,11 @@ def close_database(
     terminate: bool = False,
     save: bool = True,
 ) -> Dict[str, Any]:
-    """Release an idalib worker; the last active user shuts it down.
+    """Detach from an instance; terminate managed/headless ones by default.
 
-    ``terminate=true`` forces shutdown even while other users hold leases.
+    GUI instances (``headless=false``, created by the IDA-side plugin) stay
+    open unless ``terminate=true``; idalib workers shut down when the last
+    active user releases them.
     """
     instance_id = instance_entry.get("instance_id")
     managed_key = str(instance_id) if instance_id is not None else None
@@ -463,8 +465,16 @@ def close_database(
         except Exception:  # noqa: BLE001
             holders = []
 
-    should_terminate = terminate or bool((managed or {}).get("headless")) or not holders
+    should_terminate = terminate or bool((managed or {}).get("headless")) or (
+        headless and not holders
+    )
     if not should_terminate:
+        if not headless:
+            return {
+                "status": "released",
+                "instance_id": instance_id,
+                "message": "Detached from the IDA GUI instance; it stays open.",
+            }
         return {
             "status": "released",
             "instance_id": instance_id,

@@ -1,6 +1,6 @@
 [project]
 name = "idamcp-hub"
-version = "5.0.1"
+version = "5.1.0"
 description = "IDA Pro MCP server: stdio transport, headless idalib workers, and official IDAPython reference."
 readme = "README.md"
 license = "GPL-3.0-only"
@@ -36,4 +36,6 @@ include = [
     "scripts",
     "README.md",
     "API.md",
+    "ida-plugin.json",
+    "ida_mcp.py",
 ]

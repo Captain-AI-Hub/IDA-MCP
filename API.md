@@ -151,6 +151,11 @@
 
 ## 变更记录（契约层面）
 
+- v5.1.0：恢复 IDA 侧插件（GUI 附加用）：`hcli plugin install
+  …/releases/latest/download/main.zip` 或新增的 `idamcp-hub install` 把插件装到
+  `<IDAUSR>/plugins/IDA-MCP-Hub`；插件在 IDA 打开数据库后自动起桥并登记实例
+  （`instances list` 显示 `[gui]`），`close_database` 默认只解除附加、不关闭 IDA
+  （`terminate=true` 才停桥）；无头 worker 进程内插件自动跳过。
 - v5.0.1：CLI 新增 `idamcp-hub --version` 与 `idamcp-hub version` 子命令。
 - v5.0.0：后端对齐 IDA 9.5 SDK。调试器工具改用 IDA 9 的正式 API，修复了
   9.x 上 `dbg_list_bps` 恒为空、`dbg_delete_bp` 不删除、`dbg_enable_bp`

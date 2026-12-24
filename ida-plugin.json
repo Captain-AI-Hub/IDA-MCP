@@ -1,0 +1,63 @@
+{
+  "IDAMetadataDescriptorVersion": 1,
+  "plugin": {
+    "name": "IDA-MCP-Hub",
+    "version": "5.1.0",
+    "entryPoint": "ida_mcp.py",
+    "urls": {
+      "repository": "https://github.com/Captain-AI-Hub/IDA-MCP"
+    },
+    "description": "IDA-side JSON-RPC bridge for the IDA-MCP server (uvx idamcp-hub stdio): makes the open IDA database visible to MCP clients; headless idalib workers complement it.",
+    "categories": [
+      "disassembly-and-processor-modules",
+      "decompilation",
+      "debugging-and-tracing",
+      "api-scripting-and-automation"
+    ],
+    "keywords": [
+      "mcp",
+      "automation",
+      "reverse-engineering",
+      "debugging"
+    ],
+    "license": "GPL-3.0-only",
+    "authors": [
+      {
+        "name": "Jelasin",
+        "email": "97788570+jelasin@users.noreply.github.com"
+      }
+    ],
+    "idaVersions": ">=9.0",
+    "pythonDependencies": [],
+    "settings": [
+      {
+        "key": "ida_python",
+        "type": "string",
+        "required": false,
+        "default": "auto",
+        "name": "IDAPython interpreter path",
+        "documentation": "Python runtime used by this IDA installation; it also drives headless idalib workers. auto resolves it from the running IDA process on first launch.",
+        "prompt": true
+      },
+      {
+        "key": "request_timeout",
+        "type": "string",
+        "required": false,
+        "default": "30",
+        "name": "Request timeout",
+        "documentation": "Tool request timeout in seconds.",
+        "validation_pattern": "[0-9]+",
+        "prompt": false
+      },
+      {
+        "key": "debug",
+        "type": "boolean",
+        "required": false,
+        "default": false,
+        "name": "Debug logging",
+        "documentation": "Enable verbose IDA-MCP diagnostic logging.",
+        "prompt": true
+      }
+    ]
+  }
+}

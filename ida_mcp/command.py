@@ -5,6 +5,7 @@ Default action serves MCP over stdio (the only transport).::
 
     idamcp-hub            # serve MCP over stdio
     idamcp-hub version    # print the version
+    idamcp-hub install    # install the IDA-side bridge plugin into IDA's plugins dir
 
 Instance operations::
 
@@ -95,9 +96,10 @@ def _cmd_instances_list(args: argparse.Namespace) -> int:
         return EXIT_OK
     for entry in entries:
         input_file = entry.get("input_file") or "<unknown>"
+        kind = "[idalib]" if entry.get("headless") else "[gui]"
         print(
             f"{entry.get('instance_id')}  pid={entry.get('pid')} "
-            f"port={entry.get('port')} [idalib] {input_file}"
+            f"port={entry.get('port')} {kind} {input_file}"
         )
     return EXIT_OK
 
@@ -256,6 +258,17 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_install(args: argparse.Namespace) -> int:
+    from . import install_plugin
+
+    if args.uninstall:
+        result = install_plugin.uninstall(args.plugins_dir)
+    else:
+        result = install_plugin.install(args.plugins_dir)
+    _dump_json(result)
+    return EXIT_OK
+
+
 def _cmd_version(args: argparse.Namespace) -> int:
     from . import __version__
 
@@ -281,6 +294,20 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
     version_parser = subparsers.add_parser("version", help="Print the version")
     version_parser.set_defaults(handler=_cmd_version)
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="Install the IDA-side bridge plugin into IDA's plugins directory",
+    )
+    install_parser.add_argument(
+        "--plugins-dir",
+        default=None,
+        help="IDA plugins directory (default: <IDAUSR>/plugins)",
+    )
+    install_parser.add_argument(
+        "--uninstall", action="store_true", help="Remove the installed plugin"
+    )
+    install_parser.set_defaults(handler=_cmd_install)
 
     stdio = subparsers.add_parser(
         "stdio", help="Serve MCP over stdin/stdout (default command)"

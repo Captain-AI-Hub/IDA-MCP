@@ -2,22 +2,29 @@
 
 IDA Pro 的 MCP（Model Context Protocol）服务器：**stdio 传输**、无头 idalib worker、
 多实例生命周期管理与官方 IDAPython 文档查询。工具目录为本项目自有的
-反汇编/反编译/修改/调试全量 API（90 个工具）。**纯 idalib 架构：无 GUI 插件、
-无 IDA 可执行文件路径依赖。**
+反汇编/反编译/修改/调试全量 API（90 个工具）。**无头 idalib 为主**（不依赖 IDA
+可执行文件路径）；另附可选的 **IDA 侧桥接插件**，把打开的 IDA GUI 数据库经同一个
+桥暴露给 MCP 客户端。
 
 ```text
 MCP 客户端 ──stdio──▶ idamcp-hub 独立进程
                         │  ├─ 实例发现：<IDAUSR>/ida-mcp/instances.json
-                        │  └─ 直连各 worker 进程内的 JSON-RPC 桥（无网关、无端口注册转发）
+                        │  └─ 直连各实例的 JSON-RPC 桥（无网关、无端口注册转发）
                         ▼
              无头 idalib worker ×N（自动创建/分析 .i64，含调试器）
+             或 IDA GUI + 可选插件（打开数据库后桥自动启动并登记）
 ```
 
 ## 核心特性
 
 - **stdio 唯一传输**（`uvx idamcp-hub stdio`）。HTTP/网关/端口注册转发机制已删除。
-- **open_database**：附加已存在的同文件 worker，或启动**无头 idalib worker**
-  （自动创建并分析 .i64）。
+- **open_database**：附加已存在的同文件实例（无头 worker 或 IDA GUI），或启动
+  **无头 idalib worker**（自动创建并分析 .i64）。
+- **可选的 IDA 侧插件（GUI 附加）**：`hcli plugin install
+  https://github.com/Captain-AI-Hub/IDA-MCP/releases/latest/download/main.zip`
+  或 `idamcp-hub install` 把插件装进 IDA 的 plugins 目录；IDA 打开数据库后桥自动
+  启动并登记实例（`instances list` 显示 `[gui]`），`close_database` 默认只解除附加、
+  不关闭 IDA；无头 worker 进程内插件自动跳过（worker 有自己的桥）。
 - **多实例（无状态路由）**：`list_databases / save_database / close_database`，
   以 instance_id 标识各数据库；无 `select_database` 默认选中——每次调用显式传
   `instance_id`，省略时仅在恰好一个活跃实例时隐式路由，多实例并存时省略即报错
@@ -47,14 +54,24 @@ HCLI 一条龙（无需手填任何路径）：
 hcli ida install --download-id ida-pro:latest --set-default --accept-eula --yes
 ```
 
-### 1. 配置无头 worker 解释器（可选——运行时也会自动探测）
+### 1. IDA 侧插件（GUI 附加用；只用无头 worker 可跳过）
+
+```bash
+hcli plugin install https://github.com/Captain-AI-Hub/IDA-MCP/releases/latest/download/main.zip
+# 没有 HCLI 时（按平台装到 <IDAUSR>/plugins/IDA-MCP-Hub，默认 ~/.idapro/plugins）：
+idamcp-hub install
+```
+插件是纯标准库的 JSON-RPC 桥：IDA 打开数据库后自动在 127.0.0.1:13337+ 启动并登记
+实例（`idamcp-hub instances list` 显示 `[gui]`）；`idamcp-hub install --uninstall` 卸载。
+
+### 2. 配置无头 worker 解释器（可选——运行时也会自动探测）
 
 ```bash
 python scripts/hcli_install.py        # 探测能 import idapro 的解释器（通常即
                                       # IDA 自带 ida-python 运行时）并缓存 ida_python
 ```
 
-### 2. 独立 MCP 服务器
+### 3. 独立 MCP 服务器
 
 ```bash
 # 无需克隆，直接从 GitHub 运行（也可换成任意 ref / 本地路径）：
@@ -80,14 +97,17 @@ MCP 客户端配置（HCLI/安装器安装完成后打印同款，可直接复�
 }
 ```
 
-### 3. 无头 worker 的 Python（idalib）
+### 4. 无头 worker 的 Python（idalib）
 
-无头 `open_database` 需要一个 **`import idapro` 可用** 的 Python。检测顺序：
+无头 `open_database` 需要一个 **`import idapro` 可用** 的 Python。检测顺序（第一个
+`import idapro` 成功的即被采用，并缓存回配置）：
 
-1. 配置 `idalib_python`
-2. 配置/检测的 `ida_python`
-3. `~/.idapro/ida-config.json` 中 `ida-install-dir` 下的 `ida-python`（自编译运行时）
-4. `<state>/idalib-venv` 与 `~/.idapro/venv`
+1. 配置 `ida_python`（包内 `ida_mcp/config.conf` → 用户 `~/.idapro/ida-mcp/config.conf`
+   ——设了 `IDA_MCP_STATE_DIR` 时为 `<state_dir>/config.conf`；环境变量
+   `IDA_MCP_CONFIG_IDA_PYTHON` 可覆盖）
+2. `~/.idapro/ida-config.json` 中 `ida-install-dir` 下的 `ida-python/bin/python3`
+   （及 `python`、`python3.X`；自编译运行时）
+3. `<state_dir>/idalib-venv/bin/python` 与 `~/.idapro/venv/bin/python`
 
 首次探测成功会写入用户级配置 `~/.idapro/ida-mcp/config.conf` 缓存。
 若还没有激活的运行时：`pip install <IDA>/idalib/python/idapro-*.whl` 后运行
@@ -109,6 +129,7 @@ idamcp-hub dump <path> [-f REGEX] [--asm-only|--pseudo-only] [-o FILE]
 idamcp-hub tui <path>           # 交互式终端 UI；q 保存退出，ctrl+q 保留 worker
 idamcp-hub config show
 idamcp-hub version              # 打印版本（--version 等价）
+idamcp-hub install              # 装 IDA 侧插件到 <IDAUSR>/plugins/IDA-MCP-Hub（--uninstall 卸载）
 ```
 
 ## 配置

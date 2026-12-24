@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "5.0.1"
+__version__ = "5.1.0"
 
 from .rpc import tool, get_tools
 from .sync import idaread, idawrite
