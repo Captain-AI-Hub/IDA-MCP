@@ -4,6 +4,7 @@
 Default action serves MCP over stdio (the only transport).::
 
     idamcp-hub            # serve MCP over stdio
+    idamcp-hub version    # print the version
 
 Instance operations::
 
@@ -255,17 +256,31 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_version(args: argparse.Namespace) -> int:
+    from . import __version__
+
+    print(f"idamcp-hub {__version__}")
+    return EXIT_OK
+
+
 # ============================================================================
 # Parser
 # ============================================================================
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
     parser = argparse.ArgumentParser(
         prog="idamcp-hub",
         description="IDA-MCP: stdio MCP server + instance CLI",
     )
+    parser.add_argument(
+        "--version", action="version", version=f"idamcp-hub {__version__}"
+    )
     subparsers = parser.add_subparsers(dest="command")
+    version_parser = subparsers.add_parser("version", help="Print the version")
+    version_parser.set_defaults(handler=_cmd_version)
 
     stdio = subparsers.add_parser(
         "stdio", help="Serve MCP over stdin/stdout (default command)"

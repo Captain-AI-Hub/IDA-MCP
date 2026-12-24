@@ -108,6 +108,7 @@ idamcp-hub reference "decompile function" [--module ida_funcs]
 idamcp-hub dump <path> [-f REGEX] [--asm-only|--pseudo-only] [-o FILE]
 idamcp-hub tui <path>           # 交互式终端 UI；q 保存退出，ctrl+q 保留 worker
 idamcp-hub config show
+idamcp-hub version              # 打印版本（--version 等价）
 ```
 
 ## 配置

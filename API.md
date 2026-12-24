@@ -151,6 +151,7 @@
 
 ## 变更记录（契约层面）
 
+- v5.0.1：CLI 新增 `idamcp-hub --version` 与 `idamcp-hub version` 子命令。
 - v5.0.0：后端对齐 IDA 9.5 SDK。调试器工具改用 IDA 9 的正式 API，修复了
   9.x 上 `dbg_list_bps` 恒为空、`dbg_delete_bp` 不删除、`dbg_enable_bp`
   不生效、`pid` 恒为 null 的问题；`dbg_callstack` 优先使用
