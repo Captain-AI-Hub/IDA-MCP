@@ -6,6 +6,7 @@ Default action serves MCP over stdio (the only transport).::
     idamcp-hub            # serve MCP over stdio
     idamcp-hub version    # print the version
     idamcp-hub install    # install the IDA-side bridge plugin into IDA's plugins dir
+    idamcp-hub config set ida_python /path/to/python3   # change user config (set/unset/path)
 
 Instance operations::
 
@@ -234,6 +235,83 @@ def _cmd_config_show(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_config_path(_args: argparse.Namespace) -> int:
+    from . import config
+
+    _dump_json({"user_config": config.user_config_path()})
+    return EXIT_OK
+
+
+def _cmd_config_set(args: argparse.Namespace) -> int:
+    from . import config
+
+    key = args.key.strip()
+    if key not in config._DEFAULT_CONFIG:
+        print(
+            f"unknown config key: {key} "
+            f"(known: {', '.join(sorted(config._DEFAULT_CONFIG))})",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    value = str(args.value).strip()
+    if key == "ida_python":
+        if value and value.lower() not in config._AUTO_PYTHON_SENTINELS:
+            value = os.path.abspath(os.path.expanduser(value))
+            if not os.path.isfile(value):
+                print(f"not a file: {value}", file=sys.stderr)
+                return EXIT_ERROR
+    elif key == "request_timeout":
+        try:
+            number = int(value)
+        except ValueError:
+            print("request_timeout must be an integer", file=sys.stderr)
+            return EXIT_USAGE
+        if not 1 <= number <= 3600:
+            print("request_timeout must be between 1 and 3600", file=sys.stderr)
+            return EXIT_USAGE
+        value = str(number)
+    elif key == "debug":
+        lowered = value.lower()
+        if lowered not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+            print("debug must be a boolean (true/false)", file=sys.stderr)
+            return EXIT_USAGE
+        value = "true" if lowered in ("true", "1", "yes", "on") else "false"
+    if not config.persist_user_setting(key, value):
+        print("could not write the user config", file=sys.stderr)
+        return EXIT_ERROR
+    _dump_json(
+        {
+            "status": "set",
+            "key": key,
+            "value": value,
+            "config": config.user_config_path(),
+        }
+    )
+    return EXIT_OK
+
+
+def _cmd_config_unset(args: argparse.Namespace) -> int:
+    from . import config
+
+    key = args.key.strip()
+    if key not in config._DEFAULT_CONFIG:
+        print(
+            f"unknown config key: {key} "
+            f"(known: {', '.join(sorted(config._DEFAULT_CONFIG))})",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    removed = config.remove_user_setting(key)
+    _dump_json(
+        {
+            "status": "unset" if removed else "absent",
+            "key": key,
+            "config": config.user_config_path(),
+        }
+    )
+    return EXIT_OK
+
+
 def _cmd_dump(args: argparse.Namespace) -> int:
     from .tui import dump as dump_mod
 
@@ -363,10 +441,19 @@ def build_parser() -> argparse.ArgumentParser:
     reference.add_argument("--id", default=None, help="Instance id (default: latest)")
     reference.set_defaults(handler=_cmd_reference)
 
-    config_parser = subparsers.add_parser("config", help="Inspect configuration")
+    config_parser = subparsers.add_parser("config", help="Inspect or change configuration")
     config_sub = config_parser.add_subparsers(dest="config_command")
     config_show = config_sub.add_parser("show", help="Print the effective configuration")
     config_show.set_defaults(handler=_cmd_config_show)
+    config_path = config_sub.add_parser("path", help="Print the user config file path")
+    config_path.set_defaults(handler=_cmd_config_path)
+    config_set = config_sub.add_parser("set", help="Set a user config key")
+    config_set.add_argument("key", help="ida_python | request_timeout | debug")
+    config_set.add_argument("value", help="New value")
+    config_set.set_defaults(handler=_cmd_config_set)
+    config_unset = config_sub.add_parser("unset", help="Remove a user config key")
+    config_unset.add_argument("key", help="ida_python | request_timeout | debug")
+    config_unset.set_defaults(handler=_cmd_config_unset)
 
     dump_parser = subparsers.add_parser(
         "dump",

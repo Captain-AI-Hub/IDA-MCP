@@ -151,6 +151,10 @@
 
 ## 变更记录（契约层面）
 
+- v5.2.0：CLI 新增 `idamcp-hub config set <key> <value>` / `config unset <key>` /
+  `config path`（键：`ida_python`、`request_timeout`、`debug`；`ida_python` 校验文件
+  存在，支持 `auto`）；`config set ida_python` 是 `idamcp-hub open` 报
+  "IDA's Python cannot 'import idapro' yet" 时修 `ida_python` 的命令行入口。
 - v5.1.0：恢复 IDA 侧插件（GUI 附加用）：`hcli plugin install
   …/releases/latest/download/main.zip` 或新增的 `idamcp-hub install` 把插件装到
   `<IDAUSR>/plugins/IDA-MCP-Hub`；插件在 IDA 打开数据库后自动起桥并登记实例

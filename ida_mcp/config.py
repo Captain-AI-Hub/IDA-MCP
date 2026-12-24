@@ -380,6 +380,33 @@ def persist_user_setting(key: str, value: str) -> bool:
         return False
 
 
+def remove_user_setting(key: str) -> bool:
+    """Remove one setting from the user config (back to default/auto)."""
+    path = _user_config_file()
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return False
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    kept = [line for line in lines if not pattern.match(line)]
+    if len(kept) == len(lines):
+        return False
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.writelines(kept)
+    except OSError:
+        return False
+    global _cached_config
+    _cached_config = None
+    return True
+
+
+def user_config_path() -> str:
+    """The user-scope config file that `config set/unset` writes to."""
+    return _user_config_file()
+
+
 # ============================================================================
 # IDA / headless launch config accessors
 # ============================================================================
